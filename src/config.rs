@@ -624,7 +624,7 @@ EvalFile = "./nekochess.neko"
 [[engines]]
 name = "Patricia"
 path = "./patricia"
-nodes = 6000
+movetime_ms = 20             # Patricia 5.1 handles movetime reliably (avoid go nodes)
 [engines.uci_options]
 Hash = "16"
 Threads = "1"
