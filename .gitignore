@@ -1,0 +1,12 @@
+/target
+/output
+/logs
+/temp
+*.data
+*.pgn
+*.neko
+*.meta.json
+*.exe
+*.log
+.DS_Store
+Thumbs.db

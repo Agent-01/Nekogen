@@ -1,0 +1,83 @@
+# Nekogen configuration — NekoChess multi-engine sparring
+# Mixes NekoChess self-play with diverse opponents (aggressive, positional, top AB).
+# Uses primary-engine labeling so training scores stay calibrated to NekoChess.
+
+[general]
+threads = 0
+duration = "2h"
+contributor = "your-name"
+log_interval_secs = 10
+
+[game]
+variant = "standard"
+random_plies = 8
+random_balance_max_cp = 600
+
+[filter]
+min_ply = 16
+skip_in_check = true
+skip_noisy = true
+max_abs_score = 3000
+sample_rate = 1.0
+
+[adjudication]
+win_cp = 1000
+win_plies = 5
+draw_cp = 15
+draw_plies = 8
+draw_min_ply = 80
+max_plies = 400
+
+[output]
+data_dir = "output"
+log_dir = "logs"
+run_name = "nekochess_sparring"
+write_pgn = false
+
+[[engines]]
+name = "NekoChess"
+path = "./nekochess"
+nodes = 8000
+[engines.uci_options]
+Hash = "16"
+Threads = "1"
+EvalFile = "./nekochess.neko"
+
+[[engines]]
+name = "Patricia"
+path = "./patricia"
+nodes = 6000
+[engines.uci_options]
+Hash = "16"
+Threads = "1"
+
+[[engines]]
+name = "Stockfish"
+path = "./stockfish"
+movetime_ms = 25
+[engines.uci_options]
+Hash = "16"
+Threads = "1"
+UCI_LimitStrength = "true"
+UCI_Elo = "3100"
+
+[[matchups]]
+white = "NekoChess"
+black = "NekoChess"
+weight = 0.50
+swap_colors = false
+label_mode = "mover"
+
+[[matchups]]
+white = "NekoChess"
+black = "Patricia"
+weight = 0.25
+swap_colors = true
+label_mode = { primary = "NekoChess" }
+
+[[matchups]]
+white = "NekoChess"
+black = "Stockfish"
+weight = 0.25
+swap_colors = true
+label_mode = { primary = "NekoChess" }

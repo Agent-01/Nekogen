@@ -1,0 +1,50 @@
+# Nekogen configuration — NekoChess DFRC self-play
+# Stop gracefully anytime with Ctrl+C or by typing 'q' + Enter.
+
+[general]
+threads = 0                  # 0 = auto (logical CPUs - 1)
+duration = "infinite"        # "infinite", "30m", "2h", "1h30m", "90s"
+contributor = "your-name"
+log_interval_secs = 10
+
+[game]
+variant = "dfrc"             # "standard", "frc", "dfrc", "book"
+random_plies = 8
+random_balance_max_cp = 600
+
+[filter]
+min_ply = 16
+skip_in_check = true
+skip_noisy = true
+max_abs_score = 3000
+sample_rate = 1.0
+
+[adjudication]
+win_cp = 1000
+win_plies = 5
+draw_cp = 15
+draw_plies = 8
+draw_min_ply = 80
+max_plies = 400
+
+[output]
+data_dir = "output"
+log_dir = "logs"
+run_name = "nekochess_selfplay"
+write_pgn = false
+
+[[engines]]
+name = "NekoChess"
+path = "./nekochess"         # or "nekochess.exe" on Windows
+nodes = 5000
+[engines.uci_options]
+Hash = "16"
+Threads = "1"
+EvalFile = "./nekochess.neko"
+
+[[matchups]]
+white = "NekoChess"
+black = "NekoChess"
+weight = 1.0
+swap_colors = false
+label_mode = "mover"
