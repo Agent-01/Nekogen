@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: nekogen-windows-x86_64.zip
+            ext: ".exe"
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
+            artifact: nekogen-windows-arm64.zip
+            ext: ".exe"
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            artifact: nekogen-linux-x86_64.tar.gz
+            ext: ""
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            artifact: nekogen-linux-arm64.tar.gz
+            ext: ""
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: nekogen-macos-arm64.tar.gz
+            ext: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Install musl-tools (Linux)
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/nekogen${{ matrix.ext }}" dist/
+          Copy-Item README.md, LICENSE dist/
+          Copy-Item -Recurse examples dist/
+          Compress-Archive -Path dist/* -DestinationPath "${{ matrix.artifact }}"
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/nekogen${{ matrix.ext }}" dist/
+          cp README.md LICENSE dist/
+          cp -r examples dist/
+          tar -czf "${{ matrix.artifact }}" -C dist .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            *.zip
+            *.tar.gz
