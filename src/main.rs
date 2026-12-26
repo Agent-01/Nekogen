@@ -130,13 +130,21 @@ enum Commands {
         /// Input .data files
         inputs: Vec<PathBuf>,
 
-        /// Fisher-Yates shuffle all merged records in memory
+        /// Uniformly shuffle all merged records (uses bounded-RAM external bucket shuffle for large files)
         #[arg(long)]
         shuffle: bool,
 
         /// RNG seed for shuffling (0 = clock)
         #[arg(long, default_value_t = 0)]
         seed: u64,
+
+        /// Maximum RAM budget in MB for external shuffling (default: 512)
+        #[arg(long, default_value_t = 512)]
+        mem_mb: usize,
+
+        /// Optional directory for temporary shuffle buckets (defaults next to output)
+        #[arg(long)]
+        temp_dir: Option<PathBuf>,
     },
 
     /// Run Standard + Chess960/DFRC perft and bulletformat self-tests
@@ -287,7 +295,9 @@ fn main() {
             inputs,
             shuffle,
             seed,
-        } => tools::merge_data(&output, &inputs, shuffle, seed),
+            mem_mb,
+            temp_dir,
+        } => tools::merge_data(&output, &inputs, shuffle, seed, mem_mb, temp_dir.as_deref()),
 
         Commands::Perft => tools::run_perft_selftest(),
     };

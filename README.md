@@ -72,7 +72,10 @@ See [examples/nekochess_selfplay.toml](examples/nekochess_selfplay.toml) and [ex
 nekogen inspect output/nekochess_selfplay_20261225_120000.data
 
 # Merge multiple contributor files and shuffle into one training file
-nekogen merge merged_shuffled.data output/*.data --shuffle
+# Uses a bounded-RAM external bucket shuffle automatically when inputs exceed --mem-mb
+nekogen merge merged_shuffled.data output/*.data --shuffle --mem-mb 512
+# Optionally place temporary shuffle buckets on a fast SSD/scratch drive:
+# nekogen merge merged_shuffled.data output/*.data --shuffle --mem-mb 512 --temp-dir /fast/tmp
 
 # Verify built-in Standard + Chess960/DFRC move generator and bulletformat layout
 nekogen perft
