@@ -82,10 +82,24 @@ impl Originals {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Pair<'a> {
     data: &'a Original,
     json: &'a Original,
     input: &'a Dataset,
+}
+
+impl Pair<'_> {
+    pub(crate) fn path(&self) -> &Path {
+        &self.data.path
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.data
+            .initial
+            .len()
+            .saturating_add(self.json.initial.len())
+    }
 }
 
 pub(crate) fn candidates<'a>(

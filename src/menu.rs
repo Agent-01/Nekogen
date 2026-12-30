@@ -20,10 +20,12 @@ impl FileChoice {
         Self { name, bytes }
     }
 
-    fn label(&self, width: usize) -> String {
+    fn label(&self, width: usize, action: FileAction) -> String {
         let bytes = size(self.bytes.into());
         let stats = match width {
-            56.. => format!("  {:>10} pos  {bytes:>9}", self.bytes / REC_BYTES as u64),
+            56.. if !matches!(action, FileAction::Cleanup) => {
+                format!("  {:>10} pos  {bytes:>9}", self.bytes / REC_BYTES as u64)
+            }
             36.. => format!("  {bytes:>9}"),
             _ => String::new(),
         };
@@ -122,28 +124,36 @@ pub(crate) fn compression(
     })
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum FileAction {
+    Merge,
+    AddToRun(u64),
+    Cleanup,
+}
+
 pub(crate) fn select_files(
     input: &mut impl Questions,
     files: &[FileChoice],
-    current: Option<u64>,
+    action: FileAction,
     cancelled: &AtomicBool,
 ) -> Result<Vec<usize>, String> {
     if files.is_empty() {
         return Ok(Vec::new());
     }
-    let title = if current.is_some() {
-        "Merge this run with earlier datasets?"
-    } else {
-        "Select datasets to merge"
+    let title = match action {
+        FileAction::AddToRun(_) => "Merge this run with earlier datasets?",
+        FileAction::Merge => "Select datasets to merge",
+        FileAction::Cleanup => "Select original datasets to delete",
     };
     let mut menu = Menu::new(
         title.into(),
         Options::Files {
             files,
-            current,
+            action,
             checked: vec![false; files.len()],
         },
     );
+    menu.require_fresh_answer = matches!(action, FileAction::Cleanup);
     if !input.ask(&mut menu, cancelled)? {
         return Ok(Vec::new());
     }
@@ -161,7 +171,7 @@ enum Options<'a> {
     Single(&'a [&'a str]),
     Files {
         files: &'a [FileChoice],
-        current: Option<u64>,
+        action: FileAction,
         checked: Vec<bool>,
     },
 }
@@ -194,6 +204,16 @@ impl<'a> Menu<'a> {
             Options::Single(items) => items.len(),
             Options::Files { files, .. } => files.len(),
         }
+    }
+
+    fn is_cleanup_picker(&self) -> bool {
+        matches!(
+            self.options,
+            Options::Files {
+                action: FileAction::Cleanup,
+                ..
+            }
+        )
     }
 
     // Only Enter commits a choice. Escape always declines, even if the
@@ -241,6 +261,9 @@ impl<'a> Menu<'a> {
                 Options::Single(_) => self.cursor = len - 1,
                 Options::Files { checked, .. } => checked.fill(false),
             },
+            // Cleanup has no typed Yes shortcut for selecting everything.
+            // Space and A above are the only keys that can check a pair.
+            Key::Char(_) if self.is_cleanup_picker() => return None,
             Key::Char(ch) => {
                 if self.typed.len() < 4 {
                     self.typed.push(ch.to_ascii_lowercase());
@@ -269,18 +292,25 @@ impl<'a> Menu<'a> {
             Options::Single(items) => items[self.cursor].to_string(),
             Options::Files {
                 files,
-                current,
+                action,
                 checked,
             } => {
                 let count = checked.iter().filter(|&&on| on).count();
-                let bytes = files
+                let selected: u128 = files
                     .iter()
                     .zip(checked)
                     .filter(|(_, on)| **on)
-                    .fold(u128::from(current.unwrap_or(0)), |total, (file, _)| {
-                        total + u128::from(file.bytes)
-                    });
-                let extra = if current.is_some() { " + current" } else { "" };
+                    .map(|(file, _)| u128::from(file.bytes))
+                    .sum();
+                let (bytes, extra) = match action {
+                    FileAction::Cleanup => {
+                        return format!("{count} selected · {} to reclaim", size(selected));
+                    }
+                    FileAction::Merge => (selected, ""),
+                    FileAction::AddToRun(current) => {
+                        (selected + u128::from(*current), " + current")
+                    }
+                };
                 let positions = bytes / REC_BYTES as u128;
                 let unit = if positions == 1 {
                     "position"
@@ -298,8 +328,9 @@ impl<'a> Menu<'a> {
     fn render(&self, theme: &ColorfulTheme, height: usize, width: usize) -> Vec<String> {
         let mut title = String::new();
         let multi = matches!(self.options, Options::Files { .. });
+        let cleanup = self.is_cleanup_picker();
         let capacity = height
-            .saturating_sub(if multi { 4 } else { 3 })
+            .saturating_sub(3 + usize::from(multi) + usize::from(cleanup))
             .clamp(1, 12);
         let first = self.cursor / capacity * capacity;
         let end = (first + capacity).min(self.len());
@@ -318,7 +349,16 @@ impl<'a> Menu<'a> {
             theme.format_select_prompt(&mut title, &self.title).unwrap();
             "↑↓ Move   Enter Confirm   Esc Skip"
         };
-        let mut rows = vec![title];
+        let mut rows = Vec::new();
+        if cleanup {
+            // This notice is flushed before accepting input for the picker.
+            rows.push(
+                style("Each row pairs .data with .meta.json")
+                    .dim()
+                    .to_string(),
+            );
+        }
+        rows.push(title);
         if multi {
             let page = if self.len() > capacity {
                 format!("{}–{end}/{}   ", first + 1, self.len())
@@ -334,12 +374,16 @@ impl<'a> Menu<'a> {
                 Options::Single(items) => theme
                     .format_select_prompt_item(&mut row, items[i], active)
                     .unwrap(),
-                Options::Files { files, checked, .. } => {
+                Options::Files {
+                    files,
+                    checked,
+                    action,
+                } => {
                     row.push_str(if active { "❯ " } else { "  " });
                     theme
                         .format_multi_select_prompt_item(
                             &mut row,
-                            &files[i].label(width.saturating_sub(6)),
+                            &files[i].label(width.saturating_sub(6), *action),
                             checked[i],
                             active,
                         )
@@ -444,8 +488,14 @@ mod tests {
         let b = FileChoice::new("run-2/nekochess_selfplay_20261231_123452.data", 32);
         let c = FileChoice::new("run-1/nekochess_selfplay_20261231_123453.data", 32);
         for width in [30, 45, 72] {
-            assert_ne!(a.label(width), b.label(width));
-            assert_ne!(a.label(width), c.label(width));
+            assert_ne!(
+                a.label(width, FileAction::Merge),
+                b.label(width, FileAction::Merge)
+            );
+            assert_ne!(
+                a.label(width, FileAction::Merge),
+                c.label(width, FileAction::Merge)
+            );
         }
     }
 
@@ -453,10 +503,35 @@ mod tests {
     fn filename_display_is_bounded_and_escapes_control_characters() {
         let f = FileChoice::new("棋譜/\x1b[2J\nデータ_20261231_123452.data", 4096);
         for width in 1..96 {
-            let label = f.label(width);
+            let label = f.label(width, FileAction::Merge);
             assert!(measure_text_width(&label) <= width);
             assert!(!label.chars().any(char::is_control));
         }
+    }
+
+    #[test]
+    fn cleanup_totals_use_the_whole_pair_and_never_count_json_as_positions() {
+        let files = [
+            FileChoice::new("one.data", 120),
+            FileChoice::new("two.data", 540),
+        ];
+        let mut menu = Menu::new(
+            String::new(),
+            Options::Files {
+                files: &files,
+                action: FileAction::Cleanup,
+                checked: vec![false; 2],
+            },
+        );
+        assert_eq!(menu.summary(), "0 selected · 0 B to reclaim");
+        menu.key(Key::Char('y'));
+        assert_eq!(menu.summary(), "0 selected · 0 B to reclaim");
+        menu.key(Key::ArrowDown);
+        menu.key(Key::Char(' '));
+        assert_eq!(menu.summary(), "1 selected · 540 B to reclaim");
+        menu.key(Key::Char('A'));
+        assert_eq!(menu.summary(), "2 selected · 660 B to reclaim");
+        assert!(!files[0].label(80, FileAction::Cleanup).contains(" pos"));
     }
 
     #[test]
@@ -466,7 +541,7 @@ mod tests {
             String::new(),
             Options::Files {
                 files: &files,
-                current: Some(32),
+                action: FileAction::AddToRun(32),
                 checked: vec![false, false],
             },
         );

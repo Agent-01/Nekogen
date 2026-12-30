@@ -1,5 +1,5 @@
 use crate::export::{check_cancelled, merge_verified, write_json, write_zip, Dataset};
-use crate::menu::{self, confirm, Compression, Confirmation, FileChoice, Questions};
+use crate::menu::{self, confirm, Compression, Confirmation, FileAction, FileChoice, Questions};
 use crate::metadata::{companion, merged_json};
 use crate::tools::{REC_BYTES, STREAM_BYTES};
 use crate::writer::RunMetadata;
@@ -111,7 +111,12 @@ pub fn offer_export(
                 FileChoice::new(&name, run.bytes)
             })
             .collect();
-        let selected = menu::select_files(&mut input, &files, Some(inputs[0].bytes), cancelled)?;
+        let selected = menu::select_files(
+            &mut input,
+            &files,
+            FileAction::AddToRun(inputs[0].bytes),
+            cancelled,
+        )?;
         if !selected.is_empty() {
             let destination = exports.join(format!("{}_merged.data", meta.run_id));
             inputs.extend(selected.into_iter().map(|i| earlier[i].clone()));
@@ -141,7 +146,12 @@ pub(crate) fn select_cli_inputs(
         .files()
         .map(|(path, bytes)| FileChoice::new(&path.to_string_lossy(), bytes))
         .collect();
-    let selected = menu::select_files(keyboard, &files, None, &crate::shutdown::MERGE_CANCELLED)?;
+    let selected = menu::select_files(
+        keyboard,
+        &files,
+        FileAction::Merge,
+        &crate::shutdown::MERGE_CANCELLED,
+    )?;
     plan.select(&selected);
     Ok(!selected.is_empty())
 }
@@ -181,13 +191,47 @@ fn after_merge(
         input,
         cancelled,
     )?;
+    offer_cleanup(merged, inputs, input, cancelled)
+}
+
+fn offer_cleanup(
+    merged: &Dataset,
+    inputs: &[Dataset],
+    input: &mut impl Questions,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
     let pairs = crate::cleanup::candidates(inputs, cancelled)?;
-    if !pairs.is_empty() {
-        check_cancelled(cancelled)?;
-        crate::cleanup::list(&pairs);
-        if confirm(Confirmation::Cleanup, input, cancelled)? {
-            crate::cleanup::remove_originals(merged, &pairs, cancelled)?;
-        }
+    let Some(first) = pairs.first() else {
+        return Ok(());
+    };
+    // Retain the differing directory names when two inputs share a filename.
+    let common = first.path().parent().and_then(|parent| {
+        parent
+            .ancestors()
+            .find(|dir| pairs.iter().all(|pair| pair.path().starts_with(dir)))
+    });
+    let files: Vec<_> = pairs
+        .iter()
+        .map(|pair| {
+            let path = pair.path();
+            let name = common
+                .and_then(|dir| path.strip_prefix(dir).ok())
+                .unwrap_or(path);
+            FileChoice::new(&name.to_string_lossy(), pair.bytes())
+        })
+        .collect();
+    let checked = menu::select_files(input, &files, FileAction::Cleanup, cancelled)?;
+    if checked.is_empty() {
+        return Ok(());
+    }
+
+    // Keep the same verified identities through display, confirmation and
+    // removal. Never resolve a displayed name back to a filesystem path.
+    let selected: Vec<_> = checked.into_iter().map(|i| pairs[i]).collect();
+    check_cancelled(cancelled)?;
+    crate::cleanup::list(&selected);
+    if confirm(Confirmation::Cleanup, input, cancelled)? {
+        crate::cleanup::remove_originals(merged, &selected, cancelled)?;
     }
     Ok(())
 }
@@ -323,6 +367,29 @@ mod tests {
             .unwrap();
         assert_eq!(decoded, expected);
         assert_eq!(fs::read(plain).unwrap(), expected);
+    }
+
+    #[test]
+    fn cleanup_needs_checked_pairs_and_a_separate_confirmation() {
+        for (selection, confirmation, delete_current) in [
+            ("", "y", false),
+            ("y", "y", false),
+            (" ", "", false),
+            (" ", "yes", true),
+        ] {
+            let dir = tempdir().unwrap();
+            let earlier = run(dir.path(), "earlier", 1);
+            let current = run(dir.path(), "current", 2);
+            let answers = ["y", "n", "n", selection, confirmation]
+                .into_iter()
+                .map(str::to_owned);
+            offer_export(&current, answers, &AtomicBool::new(false)).unwrap();
+            for (run, keep) in [(&current, !delete_current), (&earlier, true)] {
+                let path = Path::new(&run.data_file);
+                assert_eq!(path.exists(), keep, "{selection:?} then {confirmation:?}");
+                assert_eq!(path.with_extension("meta.json").exists(), keep);
+            }
+        }
     }
 
     #[test]

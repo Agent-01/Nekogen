@@ -18,6 +18,7 @@ import unittest
 import zipfile
 
 
+CLEANUP = b"Select original datasets to delete"
 DELETE = b"Delete original data and JSON pairs? [y/N]"
 UP, DOWN, ENTER, ESC = b"\x1b[A", b"\x1b[B", b"\r", b"\x1b"
 
@@ -116,6 +117,7 @@ class Archives(unittest.TestCase):
     def approve_cleanup(self):
         self.answer(b"Write merged JSON?", b"n")
         self.answer(b"Compress now? [y/N]", b"n")
+        self.press(CLEANUP, b"A" + ENTER)
         self.answer(DELETE, b"yes")
 
     def check_metadata(self, data, sources, contributor):
@@ -140,6 +142,7 @@ class Archives(unittest.TestCase):
         self.expect(b"Compress now?")
         self.check_metadata(out, files, "Zoe & Ari")
         os.write(self.fd, b"1\n")
+        self.press(CLEANUP, b"A" + ENTER)
         self.expect(DELETE)
         self.check_archive(out.with_suffix(".zip"), out, out.with_suffix(".meta.json"))
         os.write(self.fd, b"\n")  # Deleting originals always requires explicit consent.
@@ -165,6 +168,7 @@ class Archives(unittest.TestCase):
             self.start("merge", out, large, second, "--shuffle", "--seed", "9", "--mem-mb", budget)
             self.answer(b"Write merged JSON?", b"yes")
             self.answer(b"Compress now?", b"")
+            self.press(CLEANUP, b"A" + ENTER)
             self.answer(DELETE, b"n")
             self.assertEqual(self.proc.wait(timeout=5), 0)
             meta = json.loads(out.with_suffix(".meta.json").read_text())
@@ -178,6 +182,7 @@ class Archives(unittest.TestCase):
         self.start("merge", merged, out, first)
         self.answer(b"Write merged JSON?", b"y")
         self.answer(b"Compress now?", b"n")
+        self.press(CLEANUP, b"A" + ENTER)
         self.answer(DELETE, b"n")
         self.assertEqual(self.proc.wait(timeout=5), 0)
         self.check_metadata(merged, [out, first], "Aria & Bo")
@@ -206,6 +211,7 @@ class Archives(unittest.TestCase):
         cmd = [binary, "merge", out, source, self.raw]
         result = subprocess.run(cmd, input=b"n\nn\ny\n", capture_output=True,
                                 timeout=5, check=True)
+        self.assertNotIn(CLEANUP, result.stdout + result.stderr)
         self.assertNotIn(DELETE, result.stdout + result.stderr)
         self.check_pair(source, True)
         self.start(*cmd[1:], "--no-prompt")
@@ -214,6 +220,7 @@ class Archives(unittest.TestCase):
         self.start(*cmd[1:])
         self.answer(b"Write merged JSON?", b"y")
         self.answer(b"Compress now?", b"1")
+        self.press(CLEANUP, b"A" + ENTER)
         self.expect(DELETE)
         self.proc.send_signal(signal.SIGINT)
         self.assertIn(self.proc.wait(timeout=5), (0, 130))
@@ -373,6 +380,7 @@ class Archives(unittest.TestCase):
                 self.start("merge", out, first, last)
                 self.answer(b"Write merged JSON?", b"n")
                 self.answer(b"Compress now? [y/N]", b"n")
+                self.press(CLEANUP, b"A" + ENTER)
                 self.expect(DELETE)
                 path = {"data": last, "json": last.with_suffix(".meta.json"), "result": out}[case]
                 other = self.root / "external"
@@ -404,6 +412,7 @@ class Archives(unittest.TestCase):
             self.answer(b"Compress now?", b"1")
             if merge:
                 # "alone" has the same data as "current" and must be skipped.
+                self.press(CLEANUP, b"A" + ENTER)
                 self.expect(DELETE)
                 data = output / "exports" / f"{current.stem}_merged.data"
                 self.check_metadata(data, [current, earlier], "Zoe & Ari")
@@ -444,6 +453,7 @@ class Archives(unittest.TestCase):
         os.write(self.fd, DOWN + b" " + UP + b" " + ENTER)
         self.press(b"Write merged JSON?", UP + ENTER)
         self.press(b"Compress now?", UP * 2 + ENTER)
+        self.press(CLEANUP, b"A" + ENTER)
         self.expect(DELETE)
         self.check_metadata(out, [current, first, second], "Zoe & Ari & Bob")
         os.write(self.fd, UP + ENTER)
@@ -461,6 +471,7 @@ class Archives(unittest.TestCase):
         os.write(self.fd, b"A" + ENTER)
         self.press(b"Write merged JSON?", UP + ENTER)
         self.press(b"Compress now?", UP + ENTER)
+        self.press(CLEANUP, b"A" + ENTER)
         self.press(DELETE, UP + ESC)  # Highlighting Yes does not authorize deletion.
         self.finish_menu()
         for source in (first, second, current):
@@ -487,6 +498,7 @@ class Archives(unittest.TestCase):
         self.start("merge", out, source, watch_tty=True)
         self.press(b"Write merged JSON?", UP + ESC)
         self.press(b"Compress now? [y/N]", UP + ENTER)
+        self.press(CLEANUP, b"A" + ENTER)
         self.press(DELETE, ENTER)
         self.finish_menu()
         self.check_pair(source, True)
@@ -535,6 +547,93 @@ class Archives(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertEqual(out.read_bytes(), b"keep")
 
+    def test_cleanup_subset_and_pair_byte_total(self):
+        first = self.generate("keep", 1, "A")
+        other = self.root / "other"
+        other.mkdir()
+        second = other / "remove.data"
+        second.write_bytes(b"b" * 32)
+        sidecar = second.with_suffix(".meta.json")
+        sidecar.write_text(json.dumps(dict(run_id=second.stem, data_file=second.name,
+                                          data_bytes=32, record_bytes=32, total_positions=1,
+                                          sha256=hashlib.sha256(second.read_bytes()).hexdigest(),
+                                          contributor="B")))
+        size = second.stat().st_size + sidecar.stat().st_size
+        out = self.root / "out.data"
+        # Selection indices refer to eligible, distinct pairs. The raw input
+        # and the repeated path still contribute to the merged bytes.
+        inputs = [self.raw, first, first, second]
+        expected = b"".join(path.read_bytes() for path in inputs)
+        self.start("merge", out, *inputs, watch_tty=True)
+        self.answer(b"Write merged JSON?", b"n")
+        self.answer(b"Compress now?", b"n")
+        self.expect(CLEANUP)
+        self.press(b"0 selected", DOWN + b" ")
+        self.expect(f"1 selected · {size} B to reclaim".encode())
+        os.write(self.fd, ENTER)
+        self.expect(DELETE)
+        self.assertIn(b"Only these original files", self.transcript)
+        listed = self.transcript.split(b"Only these original files")[-1]
+        self.assertIn(os.fsencode(second.name), listed)
+        self.assertIn(os.fsencode(sidecar.name), listed)
+        self.assertNotIn(os.fsencode(first.stem), listed)
+        self.check_pair(second, True)
+        os.write(self.fd, UP + ENTER)
+        self.finish_menu()
+        self.assertEqual(self.raw.read_bytes(), bytes(range(32)))
+        self.check_pair(first, True)
+        self.check_pair(second, False)
+        self.assertEqual(out.read_bytes(), expected)
+
+    def test_quit_cleanup_subset_can_keep_current_run(self):
+        first = self.generate("a", 1, "A")
+        second = self.generate("b", 2, "B")
+        current = self.quit_to_picker("current")
+        out = current.parent / "exports" / f"{current.stem}_merged.data"
+        os.write(self.fd, b"A" + ENTER)
+        self.press(b"Write merged JSON?", UP + ENTER)
+        self.press(b"Compress now?", UP * 2 + ENTER)
+        # Select all, then uncheck the current run at the top of the list.
+        self.press(CLEANUP, b"A " + ENTER)
+        self.expect(DELETE)
+        self.check_metadata(out, [current, first, second], "Zoe & A & B")
+        os.write(self.fd, b"yes" + ENTER)
+        self.finish_menu()
+        self.check_pair(current, True)
+        for path in (first, second):
+            self.check_pair(path, False)
+        self.check_archive(out.with_suffix(".zip"), out, out.with_suffix(".meta.json"))
+
+    def test_cleanup_picker_skip_and_interrupt(self):
+        source = self.generate("keep", 1, "A")
+        cases = (ENTER, b"AA" + ENTER, b" " + ESC, None)
+        for i, keys in enumerate(cases):
+            with self.subTest(keys=keys):
+                out = self.root / f"out{i}.data"
+                self.start("merge", out, source, watch_tty=True)
+                # Type-ahead from earlier prompts must not select any files.
+                self.press(b"Write merged JSON?", b"n\rn\rA")
+                self.expect(CLEANUP)
+                self.expect(b"0 selected")
+                if keys is None:
+                    self.proc.send_signal(signal.SIGINT)
+                    self.assertEqual(self.proc.wait(timeout=5), 130)
+                    self.assertEqual(termios.tcgetattr(self.tty), self.initial_mode)
+                else:
+                    os.write(self.fd, keys)
+                    self.finish_menu()
+                self.check_pair(source, True)
+                self.assertEqual(out.read_bytes(), source.read_bytes())
+
+    def test_cleanup_selection_requires_a_fresh_confirmation(self):
+        source = self.generate("keep", 1, "A")
+        self.start("merge", self.root / "out.data", source, watch_tty=True)
+        self.press(b"Write merged JSON?", b"n\rn\r")
+        self.press(CLEANUP, b" \ryes\r")
+        self.press(DELETE, ENTER)  # A fresh Enter accepts the safe No default.
+        self.finish_menu()
+        self.check_pair(source, True)
+
     def test_cleanup_requires_explicit_yes(self):
         replies = (b"n ", b"no ", b"y\x7f", b" ", b"ay", b"n\t", b"y es",
                    b"y\x1b[3~", b"y\t", b"y\x1b[Z")
@@ -545,6 +644,7 @@ class Archives(unittest.TestCase):
                 self.start("merge", out, source)
                 self.answer(b"Write merged JSON?", b"n")
                 self.answer(b"Compress now? [y/N]", b"n")
+                self.press(CLEANUP, b"A" + ENTER)
                 self.answer(DELETE, reply)
                 self.assertEqual(self.proc.wait(timeout=5), 0)
                 self.check_pair(source, True)
@@ -569,6 +669,7 @@ class Archives(unittest.TestCase):
                 self.start("merge", out, source)
                 self.press(b"Write merged JSON?", paste)
                 # A queued affirmative answer must never confirm deletion.
+                self.press(CLEANUP, b"A" + ENTER)
                 self.answer(DELETE, b"n")
                 self.assertEqual(self.proc.wait(timeout=5), 0)
                 self.check_pair(source, True)
@@ -579,6 +680,7 @@ class Archives(unittest.TestCase):
         self.start("merge", self.root / "out.data", source, watch_tty=True)
         self.answer(b"Write merged JSON?", b"n")
         self.answer(b"Compress now?", b"n")
+        self.press(CLEANUP, b"A" + ENTER)
         self.expect(b"Only these original files")
         termios.tcflow(self.tty, termios.TCOOFF)
         try:
@@ -599,6 +701,7 @@ class Archives(unittest.TestCase):
         out = self.root / "out.data"
         self.start("merge", out, source)
         self.press(b"Write merged JSON?", b"x\rn\ry\rn\r")
+        self.press(CLEANUP, b"A" + ENTER)
         self.answer(DELETE, b"n")
         self.assertEqual(self.proc.wait(timeout=5), 0)
         self.check_pair(source, True)
