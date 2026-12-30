@@ -1180,6 +1180,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("out.data");
         fs::write(&output, b"old").unwrap();
+        let reader = File::open(&output).unwrap();
         write_merge_output(&output, &MergePlan::default(), 0, None, |writer| {
             let other = write_merge_output(&output, &MergePlan::default(), 0, None, |_| Ok(()));
             assert!(other.is_err());
@@ -1192,6 +1193,8 @@ mod tests {
             Ok(())
         })
         .unwrap();
+        // Existing readers keep the original file. New opens see the replacement.
+        assert_eq!(std::io::read_to_string(reader).unwrap(), "old");
         assert_eq!(fs::read(output).unwrap(), b"winner");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }

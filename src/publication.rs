@@ -160,11 +160,33 @@ impl<'a> Output<'a> {
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         return exchange(temp, path, &old.initial);
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(windows)]
+        return replace_locked(temp, path)
+            .map_err(|e| format!("Failed saving '{}': {e}", path.display()));
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         temp.persist(path)
             .map(|_| ())
             .map_err(|e| format!("Failed saving '{}': {e}", path.display()))
     }
+}
+
+#[cfg(windows)]
+fn replace_locked(temp: NamedTempFile, path: &Path) -> io::Result<()> {
+    // tempfile's MoveFileExW cannot replace the open, locked destination.
+    // std retries access denied with FileRenameInfoEx and POSIX semantics.
+    // keep clears FILE_ATTRIBUTE_TEMPORARY and transfers cleanup to us.
+    let (file, staged) = temp.keep()?;
+    if let Err(error) = std::fs::rename(&staged, path) {
+        drop(file);
+        if let Err(cleanup) = std::fs::remove_file(&staged) {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("{error}. Failed removing '{}': {cleanup}", staged.display()),
+            ));
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -242,10 +264,26 @@ fn exchange(mut temp: NamedTempFile, path: &Path, original: &Metadata) -> Result
     ))
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn failed_windows_replacement_removes_only_the_staged_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("out");
+        std::fs::create_dir(&output).unwrap();
+        let original = output.join("keep");
+        std::fs::write(&original, b"old").unwrap();
+        let temp = NamedTempFile::new_in(dir.path()).unwrap();
+        let staged = temp.path().to_owned();
+        assert!(replace_locked(temp, &output).is_err());
+        assert!(!staged.try_exists().unwrap());
+        assert_eq!(std::fs::read(original).unwrap(), b"old");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn replacement_in_last_instant_is_restored() {
         let dir = tempfile::tempdir().unwrap();
