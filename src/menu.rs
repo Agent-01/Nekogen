@@ -9,11 +9,17 @@ use dialoguer::theme::{ColorfulTheme, Theme};
 use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 
+#[derive(Clone, Copy, PartialEq)]
+enum MergedFile {
+    Data,
+    Json,
+}
+
 pub(crate) struct FileChoice {
     name: String,
     bytes: u64,
     hashes: Vec<String>,
-    merged: bool,
+    merged: Option<MergedFile>,
 }
 
 impl FileChoice {
@@ -24,13 +30,20 @@ impl FileChoice {
             name,
             bytes,
             hashes: Vec::new(),
-            merged: false,
+            merged: None,
         }
     }
 
     pub(crate) fn merged(name: &str, bytes: u64) -> Self {
         Self {
-            merged: true,
+            merged: Some(MergedFile::Data),
+            ..Self::new(name, bytes)
+        }
+    }
+
+    pub(crate) fn merged_json(name: &str, bytes: u64) -> Self {
+        Self {
+            merged: Some(MergedFile::Json),
             ..Self::new(name, bytes)
         }
     }
@@ -55,7 +68,11 @@ impl FileChoice {
             _ => String::new(),
         };
         // Keep the warning visible even when the filename is abbreviated.
-        let marker = if self.merged { "MERGED DATA  " } else { "" };
+        let marker = match self.merged {
+            Some(MergedFile::Data) => "MERGED DATA  ",
+            Some(MergedFile::Json) => "MERGED JSON  ",
+            None => "",
+        };
         if width <= marker.len() {
             return marker[..width].to_owned();
         }
@@ -207,7 +224,7 @@ pub(crate) fn select_files(
     let title = match action {
         FileAction::AddToRun(_) => "Merge this run with earlier datasets?",
         FileAction::Merge => "Select datasets to merge",
-        FileAction::Cleanup if files.len() == 1 && files[0].merged => "Select files to delete",
+        FileAction::Cleanup if files.iter().all(|f| f.merged.is_some()) => "Select files to delete",
         FileAction::Cleanup => "Select original datasets to delete",
     };
     let mut menu = Menu::new(
@@ -320,13 +337,13 @@ impl<'a> Menu<'a> {
                             checked[self.cursor] = !checked[self.cursor];
                         }
                     } else if matches!(action, FileAction::Cleanup) {
-                        // Only an explicit Space may select the new merged file.
+                        // Only an explicit Space may select a new merged file.
                         let select = files
                             .iter()
                             .zip(checked.iter())
-                            .any(|(file, on)| !file.merged && !on);
+                            .any(|(file, on)| file.merged.is_none() && !on);
                         for (file, on) in files.iter().zip(checked) {
-                            if !file.merged {
+                            if file.merged.is_none() {
                                 *on = select;
                             }
                         }
@@ -423,10 +440,16 @@ impl<'a> Menu<'a> {
     fn render(&self, theme: &ColorfulTheme, height: usize, width: usize) -> Vec<String> {
         let mut title = String::new();
         let multi = matches!(self.options, Options::Files { .. });
-        let cleanup = self.is_cleanup_picker();
-        let merged = matches!(&self.options, Options::Files { files, .. }
-            if files.iter().any(|file| file.merged));
-        let originals = cleanup && (!merged || self.len() > 1);
+        let cleanup = match &self.options {
+            Options::Files {
+                action: FileAction::Cleanup,
+                files,
+                ..
+            } => *files,
+            _ => &[],
+        };
+        let merged = cleanup.iter().any(|file| file.merged.is_some());
+        let originals = cleanup.iter().any(|file| file.merged.is_none());
         let (used, overlap) = match &self.options {
             Options::Files {
                 files,
@@ -454,7 +477,7 @@ impl<'a> Menu<'a> {
                 .format_multi_select_prompt(&mut title, &self.title)
                 .unwrap();
             if merged && !originals {
-                "Space Toggle   Enter OK   Esc Skip"
+                "↑↓ Move   Space Toggle   Enter OK   Esc Skip"
             } else if merged && width >= 58 {
                 "↑↓ Move   Space Toggle   A Originals   Enter OK   Esc Skip"
             } else if merged {
@@ -473,8 +496,9 @@ impl<'a> Menu<'a> {
         let mut rows = Vec::new();
         if originals {
             // This notice is flushed before accepting input for the picker.
-            let has_zip = matches!(&self.options, Options::Files { files, .. }
-                if files.iter().any(|f| !f.merged && f.name.ends_with(".zip")));
+            let has_zip = cleanup
+                .iter()
+                .any(|f| f.merged.is_none() && f.name.ends_with(".zip"));
             let note = if has_zip {
                 "Original data includes JSON · Old ZIPs include checksums"
             } else {
@@ -483,11 +507,15 @@ impl<'a> Menu<'a> {
             rows.push(style(note).dim().to_string());
         }
         if merged {
-            rows.push(
-                style("New ZIP and any merged JSON stay · Space toggles merged data")
-                    .yellow()
-                    .to_string(),
-            );
+            let note = if cleanup
+                .iter()
+                .any(|file| file.merged == Some(MergedFile::Json))
+            {
+                "New ZIP and checksum stay · Space toggles each merged file"
+            } else {
+                "New ZIP, checksum and any merged JSON stay"
+            };
+            rows.push(style(note).yellow().to_string());
         }
         rows.push(title);
         if multi {
@@ -701,7 +729,51 @@ mod tests {
         assert_eq!(checks(&menu), [true, true, false]);
         let rendered = menu.render(&ColorfulTheme::default(), 20, 80).join("\n");
         assert!(rendered.contains("A Originals"));
-        assert!(rendered.contains("New ZIP and any merged JSON stay"));
+        assert!(rendered.contains("New ZIP, checksum and any merged JSON stay"));
+    }
+
+    #[test]
+    fn merged_json_and_data_are_independent_of_each_other_and_bulk_cleanup() {
+        let files = [
+            FileChoice::new("one.data", 120),
+            FileChoice::merged_json("exports/棋譜_20261231_123452_merged.meta.json", 13),
+            FileChoice::merged("exports/result.data", 64),
+        ];
+        let mut menu = Menu::new(
+            String::new(),
+            Options::Files {
+                files: &files,
+                action: FileAction::Cleanup,
+                checked: vec![false; files.len()],
+            },
+        );
+        menu.key(Key::Char('A'));
+        assert_eq!(checks(&menu), [true, false, false]);
+        menu.key(Key::ArrowDown);
+        menu.key(Key::Char(' '));
+        menu.key(Key::Char('a'));
+        assert_eq!(checks(&menu), [false, true, false]);
+        assert_eq!(menu.summary(), "1 selected · 13 B to reclaim");
+        menu.key(Key::ArrowDown);
+        menu.key(Key::Char(' '));
+        assert_eq!(menu.summary(), "2 selected · 77 B to reclaim");
+        menu.key(Key::Char('A'));
+        assert_eq!(checks(&menu), [true, true, true]);
+        menu.key(Key::ArrowUp);
+        menu.key(Key::Char(' '));
+        assert_eq!(checks(&menu), [true, false, true]);
+
+        let rendered = menu.render(&ColorfulTheme::default(), 20, 80).join("\n");
+        assert!(rendered.contains("New ZIP and checksum stay"));
+        assert!(rendered.contains("MERGED JSON") && rendered.contains("MERGED DATA"));
+        assert!(!rendered.contains("merged JSON stay"));
+        for width in 1..96 {
+            let label = files[1].label(width, FileAction::Cleanup);
+            assert!(measure_text_width(&label) <= width);
+            if width >= "MERGED JSON".len() {
+                assert!(label.starts_with("MERGED JSON"));
+            }
+        }
     }
 
     #[test]

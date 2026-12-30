@@ -234,10 +234,11 @@ pub(crate) fn candidates<'a>(
     Ok(pairs)
 }
 
-// The current output is never an original pair. Its ZIP and JSON stay in
-// place, and only a checksum published by this merge can enable the row.
+// Only files included in the newly published ZIP may be offered separately.
+// The new ZIP and checksum are never deletion targets.
 pub(crate) struct MergedCopy {
     data: Original,
+    json: Option<Original>,
     archive: Archive,
     expected: crate::zip_checksum::Receipt,
 }
@@ -246,6 +247,7 @@ impl MergedCopy {
     pub(crate) fn new(
         merged: &Dataset,
         data: Original,
+        metadata: Option<Original>,
         zip: &Path,
         expected: crate::zip_checksum::Receipt,
     ) -> Option<Self> {
@@ -257,8 +259,18 @@ impl MergedCopy {
         {
             return None;
         }
+        let json = if expected.includes_json() {
+            let meta = metadata?;
+            if !meta.matches(&companion(&merged.path, "meta.json"), false) {
+                return None;
+            }
+            Some(meta)
+        } else {
+            None
+        };
         Some(Self {
             data,
+            json,
             archive,
             expected,
         })
@@ -266,6 +278,30 @@ impl MergedCopy {
 
     pub(crate) fn path(&self) -> &Path {
         &self.data.path
+    }
+
+    pub(crate) fn json(&self) -> Option<(&Path, u64)> {
+        self.json
+            .as_ref()
+            .map(|file| (file.path.as_path(), file.initial.len()))
+    }
+
+    pub(crate) fn selection(&self, data: bool, json: bool) -> Option<MergedSelection<'_>> {
+        let data = data.then_some(&self.data);
+        let json = self.json.as_ref().filter(|_| json);
+        (data.is_some() || json.is_some()).then_some(MergedSelection {
+            copy: self,
+            data,
+            json,
+        })
+    }
+
+    fn check_pending(&self) -> Result<(), String> {
+        self.data.check(false)?;
+        if let Some(json) = &self.json {
+            json.check(false)?;
+        }
+        self.check_archive()
     }
 
     fn check_archive(&self) -> Result<(), String> {
@@ -281,8 +317,7 @@ impl MergedCopy {
         buf: &mut [u8],
         cancelled: &AtomicBool,
     ) -> Result<(), String> {
-        self.data.check(false)?;
-        self.check_archive()?;
+        self.check_pending()?;
         let actual = crate::zip_checksum::verify(
             merged,
             &self.archive.zip.path,
@@ -293,32 +328,54 @@ impl MergedCopy {
         if actual != self.expected {
             return Err("The compressed merge no longer matches the ZIP just created".into());
         }
-        self.check_archive()
+        self.check_pending()
     }
+}
 
-    fn remove(&self, cancelled: &AtomicBool) -> Result<(), String> {
+#[derive(Clone, Copy)]
+pub(crate) struct MergedSelection<'a> {
+    copy: &'a MergedCopy,
+    data: Option<&'a Original>,
+    json: Option<&'a Original>,
+}
+
+impl MergedSelection<'_> {
+    fn remove(self, cancelled: &AtomicBool) -> Result<(), String> {
         check_cancelled(cancelled)?;
-        self.check_archive()?;
-        let mut staged = Staged::move_files(&self.data, None, &mut HashSet::new())?;
-        self.check_archive()?;
-        check_cancelled(cancelled)?;
-        staged.delete()?;
+        self.copy.check_pending()?;
+        // Stage both selected files before unlinking either one. The staging
+        // stack is unwound in reverse so the plain data is removed last.
+        let (first, last) = match (self.json, self.data) {
+            (Some(json), data) => (json, data),
+            (None, Some(data)) => (data, None),
+            (None, None) => return Ok(()),
+        };
+        let mut staged = Staged::move_files(first, last, &mut HashSet::new())?;
+        staged.delete(|| {
+            self.copy.check_archive()?;
+            check_cancelled(cancelled)
+        })?;
         println!(
-            "Deleted the plain merged data. Kept ZIP {:?}.",
-            self.archive.zip.path
+            "Deleted selected merged files. Kept ZIP {:?}.",
+            self.copy.archive.zip.path
         );
         Ok(())
     }
 }
 
-pub(crate) fn list(pairs: &[Pair], plain: Option<&MergedCopy>) {
+pub(crate) fn list(pairs: &[Pair], plain: Option<MergedSelection>) {
     if let Some(plain) = plain {
         println!(
-            "Keeping the new ZIP {:?}, its checksum and any merged JSON.",
-            plain.archive.zip.path
+            "Keeping the new ZIP {:?} and its checksum.",
+            plain.copy.archive.zip.path
         );
         println!("Only these files will be permanently deleted:");
-        println!("  MERGED DATA  {:?}", plain.path());
+        if let Some(json) = plain.json {
+            println!("  MERGED JSON  {:?}", json.path);
+        }
+        if let Some(data) = plain.data {
+            println!("  MERGED DATA  {:?}", data.path);
+        }
     } else {
         println!("Only these original files will be permanently deleted:");
     }
@@ -398,8 +455,9 @@ impl<'a> Staged<'a> {
         Ok(())
     }
 
-    fn delete(&mut self) -> Result<(), String> {
+    fn delete(&mut self, before_unlink: impl Fn() -> Result<(), String>) -> Result<(), String> {
         while let Some((_, path)) = self.moved.last() {
+            before_unlink()?;
             fs::remove_file(path).map_err(|e| {
                 format!(
                     "Cleanup incomplete, cannot remove '{}': {e}",
@@ -488,7 +546,7 @@ fn recovery_copy(
 pub(crate) fn remove_selected(
     merged: &Dataset,
     pairs: &[Pair],
-    plain: Option<&MergedCopy>,
+    plain: Option<MergedSelection>,
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
     check_cancelled(cancelled)?;
@@ -497,9 +555,9 @@ pub(crate) fn remove_selected(
     file.try_lock_shared()
         .map_err(|e| format!("Cannot lock merged data for cleanup: {e}"))?;
     let mut buf = vec![0; STREAM_BYTES];
-    if let Some(copy) = plain {
-        println!("Verifying the new ZIP before removing plain merged data...");
-        copy.verify(merged, &mut buf, cancelled)?;
+    if let Some(selection) = plain {
+        println!("Verifying the new ZIP before removing merged files...");
+        selection.copy.verify(merged, &mut buf, cancelled)?;
     }
     let mut verified = HashSet::new();
     for pair in pairs {
@@ -545,8 +603,8 @@ pub(crate) fn remove_selected(
     } else {
         remove_pairs(merged, pairs, &file, &mut buf, cancelled, || {
             check_output()?;
-            if let Some(copy) = plain {
-                copy.check_archive()?;
+            if let Some(selection) = plain {
+                selection.copy.check_pending()?;
             }
             Ok(())
         })?;
@@ -563,9 +621,9 @@ pub(crate) fn remove_selected(
     }
     // The plain merge is always last. A failure or cancellation during
     // original cleanup must leave it available.
-    if let Some(copy) = plain {
+    if let Some(selection) = plain {
         check_output()?;
-        copy.remove(cancelled)?;
+        selection.remove(cancelled)?;
     }
     Ok(())
 }
@@ -596,7 +654,7 @@ fn remove_pairs(
             stage.check()?;
             check_output()?;
             deleting = true;
-            stage.delete()?;
+            stage.delete(|| Ok(()))?;
         }
         check_output()
     })();

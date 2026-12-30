@@ -23,6 +23,12 @@ pub(crate) struct Receipt {
     meta_sha256: Option<String>,
 }
 
+impl Receipt {
+    pub(crate) fn includes_json(&self) -> bool {
+        self.meta_sha256.is_some()
+    }
+}
+
 pub(crate) fn receipt_path(zip: &Path) -> PathBuf {
     zip.with_added_extension("sha256.json")
 }

@@ -116,21 +116,23 @@ fn after_merge(
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
     let plain = Original::snapshot(&merged.path);
-    let json = if confirm(Confirmation::WriteJson, input, cancelled)? {
+    let (json, metadata) = if confirm(Confirmation::WriteJson, input, cancelled)? {
         let path = companion(&merged.path, "meta.json");
         let bytes = merged_json(merged, inputs, shuffled, cancelled)?;
         println!("Verifying merged data before saving JSON...");
         write_json(merged, &path, &bytes, cancelled)?;
+        // Capture the file we published before showing the compression menu.
+        let metadata = Original::snapshot(&path);
         println!("Saved {}", path.display());
-        Some(bytes)
+        (Some(bytes), metadata)
     } else {
-        None
+        (None, None)
     };
     let zip = companion(&merged.path, "zip");
     let receipt = compress(merged, json.as_deref(), &zip, input, cancelled)?;
     let copy = plain
         .zip(receipt)
-        .and_then(|(file, expected)| MergedCopy::new(merged, file, &zip, expected));
+        .and_then(|(file, expected)| MergedCopy::new(merged, file, metadata, &zip, expected));
     offer_cleanup(merged, inputs, copy.as_ref(), input, cancelled)
 }
 
@@ -174,7 +176,15 @@ fn offer_cleanup(
             }
         })
         .collect();
+    let mut json_row = None;
+    let mut data_row = None;
     if let Some(copy) = copy {
+        if let Some((path, bytes)) = copy.json() {
+            json_row = Some(files.len());
+            files.push(FileChoice::merged_json(&display(path), bytes));
+        }
+        // Preserve the shortcut from the first row up to the merged data.
+        data_row = Some(files.len());
         files.push(FileChoice::merged(&display(copy.path()), merged.bytes));
     }
     let checked = menu::select_files(input, &files, FileAction::Cleanup, cancelled)?;
@@ -184,7 +194,13 @@ fn offer_cleanup(
 
     // Keep the same verified identities through display, confirmation and
     // removal. Never resolve a displayed name back to a filesystem path.
-    let plain = copy.filter(|_| checked.contains(&pairs.len()));
+    let is_checked = |row: usize| checked.contains(&row);
+    let plain = copy.and_then(|copy| {
+        copy.selection(
+            data_row.is_some_and(is_checked),
+            json_row.is_some_and(is_checked),
+        )
+    });
     let selected: Vec<_> = checked
         .into_iter()
         .filter_map(|i| pairs.get(i).copied())
