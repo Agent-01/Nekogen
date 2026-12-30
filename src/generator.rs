@@ -95,7 +95,7 @@ pub fn run_generation(cfg: Config, interactive: bool) -> Result<RunMetadata, Str
 
     // A single reader owns stdin throughout generation and the optional quit menu.
     // After Ctrl+C it may already be waiting for the first answer.
-    let input = crate::prompt::read_lines();
+    let mut input = crate::keyboard::Keyboard::new(interactive);
 
     // Weighted matchup CDF
     let total_w: f64 = cfg.matchups.iter().map(|m| m.weight).sum();
@@ -215,18 +215,17 @@ pub fn run_generation(cfg: Config, interactive: bool) -> Result<RunMetadata, Str
     let stop_file_path = cfg.general.stop_file.as_deref().map(Path::new);
     let monitor_start = Instant::now();
 
-    let mut pending_answer = None;
     while !control.stopped.load(Ordering::Acquire) {
         // A panicking worker can skip normal retirement. Let join report it.
         if handles.iter().all(thread::JoinHandle::is_finished) {
             break;
         }
         let poll = Duration::from_millis(200);
-        match input.recv_timeout(poll) {
+        match input.command(poll) {
             // Ctrl+C may have stopped generation while recv_timeout was waiting.
             // The first line after the stop belongs to the export menu.
             Ok(line) if control.stopped.load(Ordering::Acquire) => {
-                pending_answer = Some(line);
+                input.put_back(line);
                 break;
             }
             Ok(line) => match line.trim().to_ascii_lowercase().as_str() {
@@ -297,12 +296,9 @@ pub fn run_generation(cfg: Config, interactive: bool) -> Result<RunMetadata, Str
         && control.begin_export()
     {
         let cancelled = &control.cancel_export;
-        let lines = pending_answer.into_iter().chain(std::iter::from_fn(|| {
-            crate::prompt::next_answer(&input, cancelled)
-        }));
         // An interrupt can race a cleanup failure. Never hide an error
         // containing the location of the only remaining recovery copy.
-        if let Err(e) = crate::prompt::offer_export(&meta, lines, cancelled) {
+        if let Err(e) = crate::prompt::offer_export(&meta, input, cancelled) {
             if e != crate::export::CANCELLED {
                 return Err(format!("Optional export failed: {e}"));
             }

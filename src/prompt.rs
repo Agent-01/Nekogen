@@ -1,65 +1,13 @@
 use crate::export::{check_cancelled, merge_verified, write_json, write_zip, Dataset};
+use crate::menu::{self, confirm, Compression, Confirmation, FileChoice, Questions};
 use crate::metadata::{companion, merged_json};
 use crate::tools::{REC_BYTES, STREAM_BYTES};
 use crate::writer::RunMetadata;
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::thread;
-use std::time::Duration;
-
-pub(crate) fn read_lines() -> mpsc::Receiver<String> {
-    let (tx, input) = mpsc::sync_channel(1);
-    thread::spawn(move || {
-        for line in io::stdin().lock().lines().map_while(Result::ok) {
-            if tx.send(line).is_err() {
-                break;
-            }
-        }
-    });
-    input
-}
-
-// A blocked stdin read is owned by a separate thread. Poll only while a
-// question is displayed so Ctrl+C can cancel even without an answer.
-pub(crate) fn next_answer(
-    input: &mpsc::Receiver<String>,
-    cancelled: &AtomicBool,
-) -> Option<String> {
-    while !cancelled.load(Ordering::Acquire) {
-        match input.recv_timeout(Duration::from_millis(50)) {
-            Ok(line) => return Some(line),
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        }
-    }
-    None
-}
-
-fn confirm(
-    question: &str,
-    lines: &mut impl Iterator<Item = String>,
-    cancelled: &AtomicBool,
-) -> Result<bool, String> {
-    loop {
-        check_cancelled(cancelled)?;
-        print!("{question} [y/N] ");
-        io::stdout().flush().map_err(|e| e.to_string())?;
-        let answer = lines.next();
-        check_cancelled(cancelled)?;
-        let Some(answer) = answer else {
-            return Ok(false);
-        };
-        match answer.trim().to_ascii_lowercase().as_str() {
-            "y" | "yes" => return Ok(true),
-            "" | "n" | "no" => return Ok(false),
-            _ => println!("Please enter y or n."),
-        }
-    }
-}
 
 // A .data file can still be growing. Only trust the metadata written by
 // DataSink::finalize, and always read the sibling file, never a path from JSON.
@@ -138,7 +86,7 @@ fn prior_runs(current: &Dataset, cancelled: &AtomicBool) -> io::Result<Vec<Datas
 
 pub fn offer_export(
     meta: &RunMetadata,
-    mut lines: impl Iterator<Item = String>,
+    mut input: impl Questions,
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
     check_cancelled(cancelled)?;
@@ -156,17 +104,17 @@ pub fn offer_export(
 
     let mut inputs = vec![source];
     if !earlier.is_empty() {
-        for input in &earlier {
-            check_cancelled(cancelled)?;
-            println!("  {}", input.path.display());
-        }
-        if confirm(
-            "Merge this run with all completed datasets listed above?",
-            &mut lines,
-            cancelled,
-        )? {
+        let files: Vec<_> = earlier
+            .iter()
+            .map(|run| {
+                let name = run.path.file_name().unwrap_or_default().to_string_lossy();
+                FileChoice::new(&name, run.bytes)
+            })
+            .collect();
+        let selected = menu::select_files(&mut input, &files, Some(inputs[0].bytes), cancelled)?;
+        if !selected.is_empty() {
             let destination = exports.join(format!("{}_merged.data", meta.run_id));
-            inputs.extend(earlier);
+            inputs.extend(selected.into_iter().map(|i| earlier[i].clone()));
             println!("Merging {} datasets...", inputs.len());
             let merged = merge_verified(&inputs, &destination, cancelled)?;
             println!(
@@ -174,7 +122,7 @@ pub fn offer_export(
                 merged.bytes / REC_BYTES as u64,
                 merged.path.display()
             );
-            return after_merge(&merged, &inputs, false, &mut lines, cancelled);
+            return after_merge(&merged, &inputs, false, &mut input, cancelled);
         }
     }
 
@@ -182,18 +130,30 @@ pub fn offer_export(
     // from DataSink::finalize, without asking to generate it a second time.
     let json = serde_json::to_vec_pretty(meta).map_err(|e| e.to_string())?;
     let destination = exports.join(format!("{}.zip", meta.run_id));
-    compress(&inputs[0], Some(&json), &destination, &mut lines, cancelled)
+    compress(&inputs[0], Some(&json), &destination, &mut input, cancelled)
+}
+
+pub(crate) fn select_cli_inputs(
+    keyboard: &mut impl Questions,
+    plan: &mut crate::tools::MergePlan<'_>,
+) -> Result<bool, String> {
+    let files: Vec<_> = plan
+        .files()
+        .map(|(path, bytes)| FileChoice::new(&path.to_string_lossy(), bytes))
+        .collect();
+    let selected = menu::select_files(keyboard, &files, None, &crate::shutdown::MERGE_CANCELLED)?;
+    plan.select(&selected);
+    Ok(!selected.is_empty())
 }
 
 pub(crate) fn offer_cli_export(
+    input: &mut impl Questions,
     merged: &Dataset,
     sources: &[Dataset],
     shuffled: bool,
 ) -> Result<(), String> {
     let cancelled = &crate::shutdown::MERGE_CANCELLED;
-    let input = read_lines();
-    let mut lines = std::iter::from_fn(|| next_answer(&input, cancelled));
-    after_merge(merged, sources, shuffled, &mut lines, cancelled)
+    after_merge(merged, sources, shuffled, input, cancelled)
         .map_err(|e| format!("Optional export failed: {e}"))
 }
 
@@ -201,10 +161,10 @@ fn after_merge(
     merged: &Dataset,
     inputs: &[Dataset],
     shuffled: bool,
-    lines: &mut impl Iterator<Item = String>,
+    input: &mut impl Questions,
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
-    let json = if confirm("Write merged JSON?", lines, cancelled)? {
+    let json = if confirm(Confirmation::WriteJson, input, cancelled)? {
         let path = companion(&merged.path, "meta.json");
         let bytes = merged_json(merged, inputs, shuffled, cancelled)?;
         println!("Verifying merged data before saving JSON...");
@@ -218,14 +178,14 @@ fn after_merge(
         merged,
         json.as_deref(),
         &companion(&merged.path, "zip"),
-        lines,
+        input,
         cancelled,
     )?;
     let pairs = crate::cleanup::candidates(inputs, cancelled)?;
     if !pairs.is_empty() {
         check_cancelled(cancelled)?;
         crate::cleanup::list(&pairs);
-        if confirm("Delete original data and JSON pairs?", lines, cancelled)? {
+        if confirm(Confirmation::Cleanup, input, cancelled)? {
             crate::cleanup::remove_originals(merged, &pairs, cancelled)?;
         }
     }
@@ -236,26 +196,19 @@ fn compress(
     data: &Dataset,
     json: Option<&[u8]>,
     destination: &Path,
-    lines: &mut impl Iterator<Item = String>,
+    input: &mut impl Questions,
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
     check_cancelled(cancelled)?;
     println!("Selected dataset: {}", data.path.display());
     let path = companion(&data.path, "meta.json");
     let include = if let Some(bytes) = json {
-        println!("Compress now?");
-        println!("  1  Data and JSON in one ZIP");
-        println!("  2  Data only in a ZIP");
-        print!("Choice (anything else skips compression): ");
-        io::stdout().flush().map_err(|e| e.to_string())?;
-        let answer = lines.next();
-        check_cancelled(cancelled)?;
-        match answer.as_deref().map(str::trim) {
-            Some("1") => Some((path.as_path(), bytes)),
-            Some("2") => None,
-            _ => return Ok(()),
+        match menu::compression(input, cancelled)? {
+            Compression::Both => Some((path.as_path(), bytes)),
+            Compression::Data => None,
+            Compression::Skip => return Ok(()),
         }
-    } else if confirm("Compress now?", lines, cancelled)? {
+    } else if confirm(Confirmation::Compress, input, cancelled)? {
         None
     } else {
         return Ok(());
@@ -277,6 +230,14 @@ mod tests {
     use std::io::Read;
     use tempfile::tempdir;
     use zip::ZipArchive;
+
+    fn offer_export(
+        meta: &RunMetadata,
+        lines: impl Iterator<Item = String>,
+        cancelled: &AtomicBool,
+    ) -> Result<(), String> {
+        super::offer_export(meta, menu::Script(lines), cancelled)
+    }
 
     fn run(dir: &Path, name: &str, score: i16) -> RunMetadata {
         let mut cfg: Config = toml::from_str(PRESET_NEKOCHESS).unwrap();

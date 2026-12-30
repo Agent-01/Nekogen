@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 fn force_quit() -> ! {
+    crate::keyboard::restore_terminal();
     eprintln!("\nForce quit requested.");
     crate::uci::terminate_all();
     std::process::exit(130);

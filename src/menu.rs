@@ -1,0 +1,480 @@
+//! Dialoguer supplies the prompts and row formatting. Its blocking interact()
+//! loop cannot poll our cancellation flag or update the selection totals, so
+//! use the same keyboard as the generation monitor to drive both menus.
+use crate::export::check_cancelled;
+use crate::keyboard::Keyboard;
+use crate::tools::REC_BYTES;
+use dialoguer::console::{measure_text_width, pad_str, style, truncate_str, Alignment, Key, Term};
+use dialoguer::theme::{ColorfulTheme, Theme};
+use std::sync::atomic::AtomicBool;
+
+pub(crate) struct FileChoice {
+    name: String,
+    bytes: u64,
+}
+
+impl FileChoice {
+    pub fn new(name: &str, bytes: u64) -> Self {
+        // File names must never be interpreted as terminal control sequences.
+        let name = name.escape_debug().to_string();
+        Self { name, bytes }
+    }
+
+    fn label(&self, width: usize) -> String {
+        let bytes = size(self.bytes.into());
+        let stats = match width {
+            56.. => format!("  {:>10} pos  {bytes:>9}", self.bytes / REC_BYTES as u64),
+            36.. => format!("  {bytes:>9}"),
+            _ => String::new(),
+        };
+        let available = width.saturating_sub(stats.len());
+        // Keep both the directory / run name and the timestamp in view.
+        let name = if measure_text_width(&self.name) <= available {
+            self.name.clone()
+        } else if available < 3 {
+            truncate_str(&self.name, available, "…").into_owned()
+        } else {
+            let prefix = truncate_str(&self.name, available / 3, "");
+            let mut remaining = available - measure_text_width(&prefix) - 1;
+            let mut start = self.name.len();
+            for (i, ch) in self.name.char_indices().rev() {
+                let w = measure_text_width(ch.encode_utf8(&mut [0; 4]));
+                if w > remaining {
+                    break;
+                }
+                remaining -= w;
+                start = i;
+            }
+            format!("{prefix}…{}", &self.name[start..])
+        };
+        format!(
+            "{}{stats}",
+            pad_str(&name, available, Alignment::Left, None)
+        )
+    }
+}
+
+fn size(bytes: u128) -> String {
+    for (shift, unit) in [(40, "TiB"), (30, "GiB"), (20, "MiB"), (10, "KiB")] {
+        if bytes >= 1 << shift {
+            return format!("{:.1} {unit}", bytes as f64 / (1u64 << shift) as f64);
+        }
+    }
+    format!("{bytes} B")
+}
+
+pub(crate) trait Questions {
+    fn ask(&mut self, menu: &mut Menu<'_>, cancelled: &AtomicBool) -> Result<bool, String>;
+}
+
+const CONFIRM_HINT: &str = " [y/N]";
+
+pub(crate) enum Confirmation {
+    WriteJson,
+    Compress,
+    Cleanup,
+}
+
+pub(crate) fn confirm(
+    choice: Confirmation,
+    input: &mut impl Questions,
+    cancelled: &AtomicBool,
+) -> Result<bool, String> {
+    let question = match choice {
+        Confirmation::WriteJson => "Write merged JSON?",
+        Confirmation::Compress => "Compress now?",
+        Confirmation::Cleanup => "Delete original data and JSON pairs?",
+    };
+    let mut menu = Menu::new(
+        format!("{question}{CONFIRM_HINT}"),
+        Options::Single(&["Yes", "No"]),
+    );
+    menu.require_fresh_answer = matches!(choice, Confirmation::Cleanup);
+    Ok(input.ask(&mut menu, cancelled)? && menu.cursor == 0)
+}
+
+pub(crate) enum Compression {
+    Both,
+    Data,
+    Skip,
+}
+
+pub(crate) fn compression(
+    input: &mut impl Questions,
+    cancelled: &AtomicBool,
+) -> Result<Compression, String> {
+    let mut menu = Menu::new(
+        "Compress now?".into(),
+        Options::Single(&[
+            "1  Data and JSON in one ZIP",
+            "2  Data only in a ZIP",
+            "Skip compression",
+        ]),
+    );
+    Ok(if input.ask(&mut menu, cancelled)? {
+        match menu.cursor {
+            0 => Compression::Both,
+            1 => Compression::Data,
+            _ => Compression::Skip,
+        }
+    } else {
+        Compression::Skip
+    })
+}
+
+pub(crate) fn select_files(
+    input: &mut impl Questions,
+    files: &[FileChoice],
+    current: Option<u64>,
+    cancelled: &AtomicBool,
+) -> Result<Vec<usize>, String> {
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let title = if current.is_some() {
+        "Merge this run with earlier datasets?"
+    } else {
+        "Select datasets to merge"
+    };
+    let mut menu = Menu::new(
+        title.into(),
+        Options::Files {
+            files,
+            current,
+            checked: vec![false; files.len()],
+        },
+    );
+    if !input.ask(&mut menu, cancelled)? {
+        return Ok(Vec::new());
+    }
+    let Options::Files { checked, .. } = menu.options else {
+        unreachable!()
+    };
+    Ok(checked
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, on)| on.then_some(i))
+        .collect())
+}
+
+enum Options<'a> {
+    Single(&'a [&'a str]),
+    Files {
+        files: &'a [FileChoice],
+        current: Option<u64>,
+        checked: Vec<bool>,
+    },
+}
+
+pub(crate) struct Menu<'a> {
+    title: String,
+    options: Options<'a>,
+    cursor: usize,
+    typed: String,
+    require_fresh_answer: bool,
+}
+
+impl<'a> Menu<'a> {
+    fn new(title: String, options: Options<'a>) -> Self {
+        let cursor = match &options {
+            Options::Single(items) => items.len() - 1, // No or Skip
+            Options::Files { .. } => 0,
+        };
+        Self {
+            title,
+            options,
+            cursor,
+            typed: String::new(),
+            require_fresh_answer: false,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match &self.options {
+            Options::Single(items) => items.len(),
+            Options::Files { files, .. } => files.len(),
+        }
+    }
+
+    // Only Enter commits a choice. Escape always declines, even if the
+    // cursor was on Yes. Keep the original typed shortcuts for quick replies.
+    fn key(&mut self, key: Key) -> Option<bool> {
+        let len = self.len();
+        match key {
+            Key::Escape => return Some(false),
+            Key::Enter => {
+                // Retry invalid typed answers so a queued response cannot
+                // silently move to the next prompt. Cleanup always fails closed.
+                if !self.require_fresh_answer
+                    && !matches!(self.options, Options::Single([_, _, _]))
+                    && !matches!(self.typed.as_str(), "" | "yes" | "y" | "n" | "no")
+                {
+                    self.typed.clear();
+                    return None;
+                }
+                return Some(true);
+            }
+            Key::ArrowDown | Key::ArrowRight => self.cursor = (self.cursor + 1) % len,
+            Key::ArrowUp | Key::ArrowLeft => self.cursor = (self.cursor + len - 1) % len,
+            Key::Home => self.cursor = 0,
+            Key::End => self.cursor = len - 1,
+            Key::Char(ch @ (' ' | 'a' | 'A'))
+                if self.typed.is_empty() && matches!(self.options, Options::Files { .. }) =>
+            {
+                if let Options::Files { checked, .. } = &mut self.options {
+                    if ch == ' ' {
+                        checked[self.cursor] = !checked[self.cursor];
+                    } else {
+                        let all = checked.iter().all(|&on| on);
+                        checked.fill(!all);
+                    }
+                }
+            }
+            // Space never advances a confirmation, including deletion.
+            Key::Char(' ') if self.typed.is_empty() => return None,
+            Key::Tab | Key::BackTab | Key::Unknown
+                if matches!(self.options, Options::Single(_)) =>
+            {
+                self.cursor = len - 1;
+            }
+            Key::Backspace | Key::Del => match &mut self.options {
+                Options::Single(_) => self.cursor = len - 1,
+                Options::Files { checked, .. } => checked.fill(false),
+            },
+            Key::Char(ch) => {
+                if self.typed.len() < 4 {
+                    self.typed.push(ch.to_ascii_lowercase());
+                }
+                let text = self.typed.as_str();
+                match &mut self.options {
+                    Options::Single(items) => {
+                        self.cursor = match (items.len(), text) {
+                            (2, "y" | "yes") | (3, "1") => 0,
+                            (3, "2") => 1,
+                            _ => len - 1,
+                        };
+                    }
+                    Options::Files { checked, .. } => checked.fill(matches!(text, "y" | "yes")),
+                }
+                return None;
+            }
+            _ => return None,
+        }
+        self.typed.clear();
+        None
+    }
+
+    fn summary(&self) -> String {
+        match &self.options {
+            Options::Single(items) => items[self.cursor].to_string(),
+            Options::Files {
+                files,
+                current,
+                checked,
+            } => {
+                let count = checked.iter().filter(|&&on| on).count();
+                let bytes = files
+                    .iter()
+                    .zip(checked)
+                    .filter(|(_, on)| **on)
+                    .fold(u128::from(current.unwrap_or(0)), |total, (file, _)| {
+                        total + u128::from(file.bytes)
+                    });
+                let extra = if current.is_some() { " + current" } else { "" };
+                let positions = bytes / REC_BYTES as u128;
+                let unit = if positions == 1 {
+                    "position"
+                } else {
+                    "positions"
+                };
+                format!(
+                    "{count} selected{extra} · {positions} {unit} · {}",
+                    size(bytes)
+                )
+            }
+        }
+    }
+
+    fn render(&self, theme: &ColorfulTheme, height: usize, width: usize) -> Vec<String> {
+        let mut title = String::new();
+        let multi = matches!(self.options, Options::Files { .. });
+        let capacity = height
+            .saturating_sub(if multi { 4 } else { 3 })
+            .clamp(1, 12);
+        let first = self.cursor / capacity * capacity;
+        let end = (first + capacity).min(self.len());
+        let hint = if multi {
+            theme
+                .format_multi_select_prompt(&mut title, &self.title)
+                .unwrap();
+            if width >= 63 {
+                "↑↓ Move   Space Toggle   A All/none   Enter Continue   Esc Skip"
+            } else if width >= 48 {
+                "↑↓  Space Toggle  A All/none  Enter OK  Esc Skip"
+            } else {
+                "↑↓ Space  A All  Enter OK  Esc Skip"
+            }
+        } else {
+            theme.format_select_prompt(&mut title, &self.title).unwrap();
+            "↑↓ Move   Enter Confirm   Esc Skip"
+        };
+        let mut rows = vec![title];
+        if multi {
+            let page = if self.len() > capacity {
+                format!("{}–{end}/{}   ", first + 1, self.len())
+            } else {
+                String::new()
+            };
+            rows.push(format!("{page}{}", style(self.summary()).cyan()));
+        }
+        for i in first..end {
+            let active = self.cursor == i;
+            let mut row = String::new();
+            match &self.options {
+                Options::Single(items) => theme
+                    .format_select_prompt_item(&mut row, items[i], active)
+                    .unwrap(),
+                Options::Files { files, checked, .. } => {
+                    row.push_str(if active { "❯ " } else { "  " });
+                    theme
+                        .format_multi_select_prompt_item(
+                            &mut row,
+                            &files[i].label(width.saturating_sub(6)),
+                            checked[i],
+                            active,
+                        )
+                        .unwrap();
+                }
+            }
+            rows.push(row);
+        }
+        rows.push(style(hint).dim().to_string());
+        rows
+    }
+}
+
+impl Questions for Keyboard {
+    fn ask(&mut self, menu: &mut Menu<'_>, cancelled: &AtomicBool) -> Result<bool, String> {
+        check_cancelled(cancelled)?;
+        let _mode = self.enter_menu()?;
+        if menu.require_fresh_answer {
+            self.pause_answers()?;
+            check_cancelled(cancelled)?;
+        }
+        let term = Term::buffered_stdout();
+        let theme = ColorfulTheme {
+            checked_item_prefix: style("[✓]".to_owned()).green(),
+            unchecked_item_prefix: style("[ ]".to_owned()).dim(),
+            ..Default::default()
+        };
+        let mut last = 0;
+        loop {
+            let (h, w) = term.size();
+            let width = (w as usize).saturating_sub(1).max(1);
+            let rows = menu.render(&theme, h as usize, width);
+            if last != 0 {
+                term.clear_last_lines(last).map_err(|e| e.to_string())?;
+            }
+            for (index, line) in rows.iter().enumerate() {
+                let line = truncate_str(line, width, "…");
+                let mut remaining = line.as_ref();
+                if last == 0 && index == 0 && menu.require_fresh_answer {
+                    // Publish the question before enabling input, then show
+                    // the shortcut hint only once immediate replies are safe.
+                    let end = line.find(CONFIRM_HINT).unwrap_or(line.len());
+                    term.write_str(&line[..end])
+                        .and_then(|_| term.flush())
+                        .map_err(|e| e.to_string())?;
+                    self.resume_answers()?;
+                    remaining = &line[end..];
+                }
+                term.write_line(remaining).map_err(|e| e.to_string())?;
+            }
+            term.flush().map_err(|e| e.to_string())?;
+            last = rows.len();
+            let key = self.next_key(cancelled)?;
+            check_cancelled(cancelled)?;
+            if let Some(accepted) = menu.key(key) {
+                let answer = if accepted {
+                    menu.summary()
+                } else {
+                    "Skipped".to_owned()
+                };
+                term.clear_last_lines(last).map_err(|e| e.to_string())?;
+                let mut line = String::new();
+                theme
+                    .format_select_prompt_selection(&mut line, &menu.title, &answer)
+                    .unwrap();
+                term.write_line(&line)
+                    .and_then(|_| term.flush())
+                    .map_err(|e| e.to_string())?;
+                return Ok(accepted);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct Script<I>(pub I);
+
+#[cfg(test)]
+impl<I: Iterator<Item = String>> Questions for Script<I> {
+    fn ask(&mut self, menu: &mut Menu<'_>, cancelled: &AtomicBool) -> Result<bool, String> {
+        check_cancelled(cancelled)?;
+        for line in self.0.by_ref() {
+            check_cancelled(cancelled)?;
+            for ch in line.chars() {
+                menu.key(Key::Char(ch));
+            }
+            if let Some(answer) = menu.key(Key::Enter) {
+                return Ok(answer);
+            }
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinguish_directories_and_timestamps_in_a_narrow_terminal() {
+        let a = FileChoice::new("run-1/nekochess_selfplay_20261231_123452.data", 32);
+        let b = FileChoice::new("run-2/nekochess_selfplay_20261231_123452.data", 32);
+        let c = FileChoice::new("run-1/nekochess_selfplay_20261231_123453.data", 32);
+        for width in [30, 45, 72] {
+            assert_ne!(a.label(width), b.label(width));
+            assert_ne!(a.label(width), c.label(width));
+        }
+    }
+
+    #[test]
+    fn filename_display_is_bounded_and_escapes_control_characters() {
+        let f = FileChoice::new("棋譜/\x1b[2J\nデータ_20261231_123452.data", 4096);
+        for width in 1..96 {
+            let label = f.label(width);
+            assert!(measure_text_width(&label) <= width);
+            assert!(!label.chars().any(char::is_control));
+        }
+    }
+
+    #[test]
+    fn totals_include_current_run_once() {
+        let files = [FileChoice::new("one", 64), FileChoice::new("two", 128)];
+        let mut menu = Menu::new(
+            String::new(),
+            Options::Files {
+                files: &files,
+                current: Some(32),
+                checked: vec![false, false],
+            },
+        );
+        menu.key(Key::Char(' '));
+        assert_eq!(menu.summary(), "1 selected + current · 3 positions · 96 B");
+        menu.key(Key::Char('A'));
+        assert_eq!(menu.summary(), "2 selected + current · 7 positions · 224 B");
+        menu.key(Key::Char('a'));
+        assert_eq!(menu.summary(), "0 selected + current · 1 position · 32 B");
+    }
+}

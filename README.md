@@ -44,12 +44,14 @@ Press `Ctrl+C` or type `q` + Enter at any time to stop cleanly. Share the genera
 
 #### Merge, metadata and ZIP on quit
 
-After a manual stop in a terminal, Nekogen saves the current run and its metadata. Concurrent runs with the same name get distinct filenames. Pressing Enter skips the current choice.
+After a manual stop in a terminal, Nekogen saves the current run and its metadata. Concurrent runs with the same name get distinct filenames.
 
-1. **Merge this run with all completed datasets listed above?** This appears only when the same output directory contains another distinct, complete run. Nekogen checks each matching `.data` and `.meta.json` pair for a matching name, record count, byte length and SHA-256 checksum. Checking large files can take a while. Yes writes `exports/<run_id>_merged.data` before asking the next question.
-2. **Write merged JSON?** This only appears after a successful merge. Yes writes `<run_id>_merged.meta.json` beside the merged data.
-3. **Compress now?** With JSON available, choose **1** for one ZIP containing the data and JSON, **2** for a ZIP containing only the data, or anything else to skip compression. If you declined merged JSON, the question becomes **Compress now? [y/N]**. Yes makes a data-only ZIP. If you skipped the merge, the original run already has JSON, so the numbered choices apply to that run.
-4. **Delete original data and JSON pairs? [y/N]** After a successful merge and any requested exports, Nekogen lists the eligible input pairs, including the current run. Only an explicit yes deletes them. Enter keeps them. If you decline merged JSON and approve deletion, the original metadata will be lost.
+Use **↑ / ↓** to move, **Space** to check or uncheck a file, and **A** to select all or clear all. **Enter** accepts the displayed selection. **Esc** skips the current question. The file list starts empty, and the other menus default to **No** or **Skip**. You can still type a shortcut and press Enter.
+
+1. **Merge this run with earlier datasets?** This appears only if the output directory contains another distinct, complete run. Nekogen verifies each matching `.data` and `.meta.json` pair against the name, record count, byte length and SHA-256 checksum. Checking large files can take a while. The totals include the current run automatically. Select earlier runs to include, or use `y` to include all of them. Enter with nothing checked skips merging. A merge writes `exports/<run_id>_merged.data` before the next question.
+2. **Write merged JSON?** After a successful merge, choose Yes to write `<run_id>_merged.meta.json` beside the data.
+3. **Compress now?** Choose **1** for one ZIP containing the data and JSON, **2** for a data-only ZIP, or **Skip compression**. If you declined merged JSON, choose Yes or No for a data-only ZIP. If you skipped merging, the original run already has JSON, so the three choices apply to that run.
+4. **Delete original data and JSON pairs?** After a successful merge and any requested exports, Nekogen lists the eligible input pairs, including the current run. Wait for this question to appear, then select Yes and press Enter to permanently delete the listed pairs. Nekogen discards answers queued before this question. Unchecked runs stay in place. If you decline merged JSON and approve deletion, the original metadata will be lost.
 
 A merged archive is named `exports/<run_id>_merged.zip`. A single-run archive is named `exports/<run_id>.zip`. Extract the ZIP before training or running `inspect`. Nekogen uses standard DEFLATE and switches to ZIP64 for large files. Your extractor must support ZIP64 for those files. Older `.data.gz` archives remain usable with a gzip extractor.
 
@@ -104,6 +106,9 @@ nekogen inspect output/nekochess_selfplay_20261225_120000.data
 # Concatenate inputs in the order provided
 nekogen merge merged.data output/*.data
 
+# Pick a subset in the terminal, optionally combined with --shuffle
+nekogen merge merged.data --select output/*.data
+
 # Shuffle all positions, with a 16 MiB record buffer budget by default
 nekogen merge merged_shuffled.data output/*.data --shuffle
 # Optionally choose another budget and a fast disk for temporary files
@@ -113,9 +118,11 @@ nekogen merge merged_shuffled.data output/*.data --shuffle
 nekogen perft
 ```
 
+By default, `merge` includes every input you pass, including repeats. Add `--select` to choose files first. The picker preserves argument order. Esc or Enter with nothing checked leaves the destination untouched. Use a terminal for both input and output with `--select`. This flag cannot be combined with `--no-prompt`.
+
 In an interactive terminal, `nekogen merge` offers the same JSON, ZIP and cleanup choices after saving a regular output file. For `merged.data`, these produce `merged.meta.json` and `merged.zip` in the same directory. Only source metadata matching the actual bytes contributes to the summary. Repeated inputs count each time. Cleanup lists each eligible pair once and can include files from other directories. Use `--no-prompt` for an unattended merge. Redirected input or output, devices, pipes and symlink destinations skip the menu.
 
-**Plain merge** and the merge on quit copy up to 32,768 positions (1 MiB) at a time. A `.data` file contains consecutive 32-byte positions without game boundaries. The CLI includes every input you pass, including repeats. Keep merged files outside the input glob.
+**Plain merge** and the merge on quit copy up to 32,768 positions (1 MiB) at a time. A `.data` file contains consecutive 32-byte positions without game boundaries. Keep merged files outside the input glob.
 
 For regular files, `merge` writes a temporary result alongside the destination and replaces it only after success. It rejects output aliases of any input and checks for input size changes. Use completed files, especially when merging from a directory with active generators. Press Ctrl+C once to cancel and clean up, or again while cleanup is in progress to force exit. A cancelled standalone merge returns status 130. Bytes already sent to a pipe cannot be recalled.
 

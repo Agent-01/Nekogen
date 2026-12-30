@@ -5,6 +5,8 @@ mod export;
 #[cfg(unix)]
 mod fifo;
 mod generator;
+mod keyboard;
+mod menu;
 mod metadata;
 mod openings;
 mod prompt;
@@ -143,6 +145,10 @@ enum Commands {
 
         /// Input .data files
         inputs: Vec<PathBuf>,
+
+        /// Pick a subset of the input files using the keyboard
+        #[arg(long, conflicts_with = "no_prompt")]
+        select: bool,
 
         /// Uniformly shuffle all merged records (uses bounded-RAM external bucket shuffle for large files)
         #[arg(long)]
@@ -313,6 +319,7 @@ fn main() {
         Commands::Merge {
             output,
             inputs,
+            select,
             shuffle,
             seed,
             mem_mb,
@@ -320,9 +327,24 @@ fn main() {
             no_prompt,
         } => shutdown::install_merge_handler().and_then(|()| {
             let interactive = !no_prompt && io::stdin().is_terminal() && io::stdout().is_terminal();
+            let mut keyboard = None;
+            if select && !interactive {
+                return Err("--select requires an interactive terminal".into());
+            }
+            let mut plan = tools::MergePlan::new(&inputs)?;
+            if select {
+                if inputs.is_empty() {
+                    return Err("Provide at least one input .data file to select from".into());
+                }
+                let keys = keyboard.insert(keyboard::Keyboard::new(true));
+                if !prompt::select_cli_inputs(keys, &mut plan)? {
+                    println!("No datasets selected. Merge skipped.");
+                    return Ok(());
+                }
+            }
             let (merged, sources) = tools::merge_data(
                 &output,
-                &inputs,
+                plan,
                 shuffle,
                 seed,
                 mem_mb,
@@ -330,7 +352,8 @@ fn main() {
                 interactive,
             )?;
             if interactive && output.symlink_metadata().is_ok_and(|m| m.is_file()) {
-                prompt::offer_cli_export(&merged, &sources, shuffle)?;
+                let keys = keyboard.get_or_insert_with(|| keyboard::Keyboard::new(true));
+                prompt::offer_cli_export(keys, &merged, &sources, shuffle)?;
             }
             Ok(())
         }),

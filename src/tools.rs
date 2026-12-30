@@ -112,11 +112,48 @@ fn canonicalize_output(path: &Path) -> Result<PathBuf, String> {
     Ok(canon_parent.join(file_name))
 }
 
-// Snapshot every length before starting. Two files can change size in
-// opposite directions without affecting their combined record count.
+// The output must be distinct from every path offered in the picker, even
+// when the user leaves some unchecked. Only selected inputs supply records.
+#[derive(Default)]
+pub(crate) struct MergePlan<'a> {
+    all_paths: &'a [PathBuf],
+    selected: Vec<MergeInput<'a>>,
+}
+
+impl<'a> MergePlan<'a> {
+    pub(crate) fn new(paths: &'a [PathBuf]) -> Result<Self, String> {
+        let selected = paths
+            .iter()
+            .map(|p| MergeInput::snapshot(p))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            all_paths: paths,
+            selected,
+        })
+    }
+
+    pub(crate) fn files(&self) -> impl Iterator<Item = (&Path, u64)> {
+        self.selected
+            .iter()
+            .map(|input| (input.path, input.initial.len()))
+    }
+
+    pub(crate) fn select(&mut self, indices: &[usize]) {
+        // The menu returns sorted indices, including separate entries for
+        // repeated paths. Preserve argument order and the initial snapshots.
+        let mut chosen = indices.iter().copied().peekable();
+        let mut index = 0;
+        self.selected.retain(|_| {
+            let keep = chosen.next_if_eq(&index).is_some();
+            index += 1;
+            keep
+        });
+    }
+}
+
 struct MergeInput<'a> {
     path: &'a Path,
-    bytes: u64,
+    initial: fs::Metadata,
     // Only original inputs to an interactive merge need provenance. Hash
     // the bytes actually read, before shuffling and without a second pass.
     digest: Option<std::cell::RefCell<Sha256>>,
@@ -140,7 +177,7 @@ impl<'a> MergeInput<'a> {
         }
         Ok(Self {
             path,
-            bytes,
+            initial: meta,
             digest: None,
             originals: None,
         })
@@ -153,7 +190,7 @@ impl<'a> MergeInput<'a> {
     }
 
     fn check_size(&self, bytes: u64) -> Result<(), String> {
-        if self.bytes != bytes {
+        if self.initial.len() != bytes {
             return Err(format!(
                 "Input size changed during merge: '{}'",
                 self.path.display()
@@ -162,15 +199,38 @@ impl<'a> MergeInput<'a> {
         Ok(())
     }
 
+    fn check_file(&self, meta: &fs::Metadata) -> Result<(), String> {
+        self.check_size(meta.len())?;
+        if !crate::publication::unchanged(&self.initial, meta) {
+            return Err(format!(
+                "Input changed during merge: '{}'",
+                self.path.display()
+            ));
+        }
+        Ok(())
+    }
+
+    fn open(&self) -> Result<File, String> {
+        let (file, meta) = open_input(self.path)?;
+        self.check_file(&meta)?;
+        Ok(file)
+    }
+
     fn stream(
         &self,
         buf: &mut [u8],
         mut consume: impl FnMut(&[u8]) -> std::io::Result<()>,
     ) -> Result<(), String> {
-        self.check_size(stream_records(self.path, buf, |chunk| {
-            self.record(chunk);
-            consume(chunk)
-        })?)
+        self.check_size(stream_file(
+            self.open()?,
+            self.path,
+            self.initial.len(),
+            buf,
+            |chunk| {
+                self.record(chunk);
+                consume(chunk)
+            },
+        )?)
     }
 }
 
@@ -179,24 +239,19 @@ fn verify_inputs(inputs: &[MergeInput<'_>]) -> Result<(), String> {
         check_cancelled()?;
         let meta = fs::metadata(input.path)
             .map_err(|e| format!("Failed reading '{}': {e}", input.path.display()))?;
-        if !meta.is_file() {
-            return Err(format!(
-                "Expected a regular file: '{}'",
-                input.path.display()
-            ));
-        }
-        input.check_size(meta.len())?;
+        input.check_file(&meta)?;
     }
     check_cancelled()
 }
 
 fn write_merge_output(
     path: &Path,
-    inputs: &[MergeInput<'_>],
+    plan: &MergePlan<'_>,
     bytes: u64,
     scratch: Option<&Path>,
     write: impl FnOnce(&mut dyn Write) -> Result<(), String>,
 ) -> Result<(), String> {
+    let inputs = &plan.selected;
     let dest = canonicalize_output(path)?;
     let existing = match fs::metadata(&dest) {
         Ok(meta) => Some(meta),
@@ -224,15 +279,16 @@ fn write_merge_output(
     }
 
     let output = crate::publication::Output::prepare(&dest, existing.as_ref())?;
-    for input in inputs {
+    for path_in_list in plan.all_paths {
         check_cancelled()?;
-        if output.aliases(input.path)? {
+        if output.aliases(path_in_list)? {
             return Err(format!(
                 "Output file '{}' must not be the same as any input file",
                 path.display()
             ));
         }
     }
+    verify_inputs(inputs)?;
     crate::space::check_merge(dest.parent(), scratch, bytes)?;
     let mut temp = output.stage()?;
     write(temp.as_file_mut())?;
@@ -263,10 +319,19 @@ fn read_aligned_chunk(reader: &mut impl Read, buf: &mut [u8]) -> Result<usize, S
 pub(crate) fn stream_records(
     path: &Path,
     buf: &mut [u8],
+    consume: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> Result<u64, String> {
+    let (reader, meta) = open_input(path)?;
+    stream_file(reader, path, meta.len(), buf, consume)
+}
+
+fn stream_file(
+    mut reader: File,
+    path: &Path,
+    expected: u64,
+    buf: &mut [u8],
     mut consume: impl FnMut(&[u8]) -> std::io::Result<()>,
 ) -> Result<u64, String> {
-    let (mut reader, meta) = open_input(path)?;
-    let expected = meta.len();
     let mut bytes = 0;
     loop {
         check_cancelled()?;
@@ -304,9 +369,8 @@ fn shuffle_and_write_files(
     let mut offset = 0usize;
     for input in inputs {
         check_cancelled()?;
-        let (mut f, meta) = open_input(input.path)?;
-        let bytes = meta.len();
-        input.check_size(bytes)?;
+        let mut f = input.open()?;
+        let bytes = input.initial.len();
         if bytes > (size - offset) as u64 {
             return Err(format!(
                 "Input size changed during shuffle: '{}'",
@@ -365,7 +429,7 @@ fn external_shuffle_into(
     delete_inputs_after: bool,
 ) -> Result<(), String> {
     check_cancelled()?;
-    let total_bytes: u64 = inputs.iter().map(|i| i.bytes).sum();
+    let total_bytes: u64 = inputs.iter().map(|i| i.initial.len()).sum();
     if total_bytes == 0 {
         if delete_inputs_after {
             for inp in inputs {
@@ -559,7 +623,7 @@ pub fn inspect_data(path: &Path) -> Result<(), String> {
 
 pub fn merge_data(
     out_path: &Path,
-    inputs: &[PathBuf],
+    plan: MergePlan<'_>,
     shuffle: bool,
     seed: u64,
     mem_mb: usize,
@@ -572,7 +636,7 @@ pub fn merge_data(
     let mem_budget_bytes = (mem_mb as u64).saturating_mul(1024 * 1024);
     merge_data_impl(
         out_path,
-        inputs,
+        plan,
         shuffle,
         seed,
         mem_budget_bytes,
@@ -585,7 +649,7 @@ pub fn merge_data(
 #[allow(clippy::too_many_arguments)]
 fn merge_data_impl(
     out_path: &Path,
-    inputs: &[PathBuf],
+    mut plan: MergePlan<'_>,
     shuffle: bool,
     seed: u64,
     mem_budget_bytes: u64,
@@ -593,24 +657,21 @@ fn merge_data_impl(
     temp_dir: Option<&Path>,
     collect_sources: bool,
 ) -> Result<(Dataset, Vec<Dataset>), String> {
-    if inputs.is_empty() {
+    if plan.selected.is_empty() {
         return Err("Provide at least one input .data file".to_string());
     }
     let mem_budget_bytes = mem_budget_bytes.max((64 * REC_BYTES) as u64);
 
-    let inputs = inputs
-        .iter()
-        .map(|path| {
-            let mut input = MergeInput::snapshot(path)?;
-            if collect_sources {
-                input.originals = crate::cleanup::Originals::snapshot(path);
-                input.digest = Some(Default::default());
-            }
-            Ok(input)
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    if collect_sources {
+        for input in &mut plan.selected {
+            check_cancelled()?;
+            input.originals = crate::cleanup::Originals::snapshot(input.path);
+            input.digest = Some(Default::default());
+        }
+    }
+    let inputs = &plan.selected;
     let total_bytes = inputs.iter().try_fold(0u64, |sum, input| {
-        sum.checked_add(input.bytes)
+        sum.checked_add(input.initial.len())
             .ok_or("Total dataset size overflows u64")
     })?;
     let total_recs = total_bytes / REC_BYTES as u64;
@@ -621,13 +682,13 @@ fn merge_data_impl(
 
     let mut hasher = Sha256::new();
     let scratch = (shuffle && total_bytes > mem_budget_bytes).then_some(temp_dir.unwrap_or(parent));
-    write_merge_output(out_path, &inputs, total_bytes, scratch, |w| {
+    write_merge_output(out_path, &plan, total_bytes, scratch, |w| {
         if total_recs == 0 {
             return Ok(());
         }
         if !shuffle {
             let mut buf = vec![0u8; STREAM_BYTES];
-            for input in &inputs {
+            for input in inputs {
                 input.stream(&mut buf, |chunk| {
                     w.write_all(chunk)?;
                     hasher.update(chunk);
@@ -647,11 +708,11 @@ fn merge_data_impl(
                 "Shuffling {total_recs} record(s) ({:.2} MB) in memory...",
                 total_bytes as f64 / (1024.0 * 1024.0)
             );
-            return shuffle_and_write_files(&inputs, total_bytes, w, &mut hasher, &mut rng, false);
+            return shuffle_and_write_files(inputs, total_bytes, w, &mut hasher, &mut rng, false);
         };
         let tmp_guard = TempDirGuard::create(tmp_root)?;
         external_shuffle_into(
-            &inputs,
+            inputs,
             w,
             &mut hasher,
             &mut rng,
@@ -673,13 +734,14 @@ fn merge_data_impl(
         inputs.len(),
         out_path.display()
     );
-    let sources = inputs
+    let sources = plan
+        .selected
         .into_iter()
         .filter_map(|input| {
             input.digest.map(|hash| Dataset {
                 path: input.path.to_owned(),
                 originals: input.originals,
-                bytes: input.bytes,
+                bytes: input.initial.len(),
                 sha256: format!("{:x}", hash.into_inner().finalize()),
             })
         })
@@ -864,7 +926,7 @@ mod tests {
 
         merge_data_impl(
             &out,
-            &[a.clone(), b.clone()],
+            MergePlan::new(&[a.clone(), b.clone()]).unwrap(),
             false,
             0,
             u64::MAX,
@@ -894,7 +956,7 @@ mod tests {
 
         merge_data_impl(
             &o1,
-            &[a.clone(), b.clone()],
+            MergePlan::new(&[a.clone(), b.clone()]).unwrap(),
             true,
             42,
             1024 * 1024,
@@ -905,7 +967,7 @@ mod tests {
         .unwrap();
         merge_data_impl(
             &o2,
-            &[a.clone(), b.clone()],
+            MergePlan::new(&[a.clone(), b.clone()]).unwrap(),
             true,
             42,
             1024 * 1024,
@@ -943,8 +1005,28 @@ mod tests {
 
         // 2000 * 32 = 64 KB total with 8 KB budget -> multi-bucket external shuffle
         let inputs = [a.clone(), b.clone(), c.clone()];
-        merge_data_impl(&o1, &inputs, true, 1337, 8 * 1024, 256, Some(&dir), false).unwrap();
-        merge_data_impl(&o2, &inputs, true, 1337, 8 * 1024, 256, Some(&dir), false).unwrap();
+        merge_data_impl(
+            &o1,
+            MergePlan::new(&inputs).unwrap(),
+            true,
+            1337,
+            8 * 1024,
+            256,
+            Some(&dir),
+            false,
+        )
+        .unwrap();
+        merge_data_impl(
+            &o2,
+            MergePlan::new(&inputs).unwrap(),
+            true,
+            1337,
+            8 * 1024,
+            256,
+            Some(&dir),
+            false,
+        )
+        .unwrap();
 
         let mut expected = read_raw_recs(&a);
         expected.extend(read_raw_recs(&b));
@@ -969,7 +1051,17 @@ mod tests {
         let count = (OPEN_BUCKETS + 8) * 3 * 1024 / REC_BYTES;
         let rows: Vec<_> = (0..count).map(|i| make_rec((i / 2) as u64)).collect();
         write_recs(&inputs[0], &rows);
-        merge_data_impl(&out, &inputs, true, 123, 4096, 256, None, false).unwrap();
+        merge_data_impl(
+            &out,
+            MergePlan::new(&inputs).unwrap(),
+            true,
+            123,
+            4096,
+            256,
+            None,
+            false,
+        )
+        .unwrap();
         let before = read_raw_recs(&inputs[0]);
         let after = read_raw_recs(&out);
         assert_ne!(before, after);
@@ -991,7 +1083,7 @@ mod tests {
         // 64 KB total, 4 KB budget, max_buckets=4 -> forces recursive multi-level splits
         merge_data_impl(
             &out,
-            &[a.clone(), b.clone()],
+            MergePlan::new(&[a.clone(), b.clone()]).unwrap(),
             true,
             99,
             4 * 1024,
@@ -1020,7 +1112,7 @@ mod tests {
         fs::hard_link(&input, &output).unwrap();
         let err = merge_data(
             &output,
-            std::slice::from_ref(&input),
+            MergePlan::new(std::slice::from_ref(&input)).unwrap(),
             false,
             0,
             1,
@@ -1040,7 +1132,7 @@ mod tests {
         let output = dir.path().join("out.data");
         fs::write(&input, [5; REC_BYTES]).unwrap();
         fs::write(&output, b"keep").unwrap();
-        let inputs = [MergeInput::snapshot(&input).unwrap()];
+        let inputs = MergePlan::new(std::slice::from_ref(&input)).unwrap();
         let result = write_merge_output(&output, &inputs, REC_BYTES as u64, None, |file| {
             file.write_all(&[5; REC_BYTES]).unwrap();
             // Windows denies reads through another handle during an exclusive lock.
@@ -1053,7 +1145,16 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(fs::read(&output).unwrap(), b"keep");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
-        merge_data(&output, &[input], false, 0, 1, None, false).unwrap();
+        merge_data(
+            &output,
+            MergePlan::new(&[input]).unwrap(),
+            false,
+            0,
+            1,
+            None,
+            false,
+        )
+        .unwrap();
         assert_eq!(fs::read(output).unwrap(), [5; REC_BYTES]);
     }
 
@@ -1062,8 +1163,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("out.data");
         fs::write(&output, b"old").unwrap();
-        write_merge_output(&output, &[], 0, None, |writer| {
-            let other = write_merge_output(&output, &[], 0, None, |_| Ok(()));
+        write_merge_output(&output, &MergePlan::default(), 0, None, |writer| {
+            let other = write_merge_output(&output, &MergePlan::default(), 0, None, |_| Ok(()));
             assert!(other.is_err());
             // Windows denies reads through another handle during an exclusive lock.
             #[cfg(windows)]
@@ -1087,7 +1188,7 @@ mod tests {
             if action != "create" {
                 fs::write(&output, b"old").unwrap();
             }
-            let result = write_merge_output(&output, &[], 0, None, |_| {
+            let result = write_merge_output(&output, &MergePlan::default(), 0, None, |_| {
                 if action == "unlink" {
                     fs::remove_file(&output).unwrap();
                 } else {
@@ -1116,10 +1217,8 @@ mod tests {
         let output = dir.path().join("out.data");
         fs::write(&a, [1; REC_BYTES]).unwrap();
         fs::write(&b, [2; REC_BYTES]).unwrap();
-        let inputs = [
-            MergeInput::snapshot(&a).unwrap(),
-            MergeInput::snapshot(&b).unwrap(),
-        ];
+        let paths = [a.clone(), b.clone()];
+        let inputs = MergePlan::new(&paths).unwrap();
         let err = write_merge_output(&output, &inputs, 2 * REC_BYTES as u64, None, |file| {
             file.write_all(&[0; 2 * REC_BYTES]).unwrap();
             fs::write(&a, [1; 2 * REC_BYTES]).unwrap();
@@ -1159,7 +1258,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("input.data");
         fs::write(&input, [1; REC_BYTES]).unwrap();
-        merge_data(Path::new("/dev/null"), &[input], false, 0, 1, None, false).unwrap();
+        merge_data(
+            Path::new("/dev/null"),
+            MergePlan::new(&[input]).unwrap(),
+            false,
+            0,
+            1,
+            None,
+            false,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1173,8 +1281,17 @@ mod tests {
         write_recs(&b, &rb);
 
         let before = fs::read(&a).unwrap();
-        let err = merge_data_impl(&a, &[a.clone(), b], true, 1, 64 * 1024, 256, None, false)
-            .expect_err("must reject overwriting input");
+        let err = merge_data_impl(
+            &a,
+            MergePlan::new(&[a.clone(), b]).unwrap(),
+            true,
+            1,
+            64 * 1024,
+            256,
+            None,
+            false,
+        )
+        .expect_err("must reject overwriting input");
         assert!(err.contains("must not be the same"));
         assert_eq!(fs::read(&a).unwrap(), before);
         let _ = fs::remove_dir_all(&dir);

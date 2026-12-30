@@ -19,6 +19,7 @@ import zipfile
 
 
 DELETE = b"Delete original data and JSON pairs? [y/N]"
+UP, DOWN, ENTER, ESC = b"\x1b[A", b"\x1b[B", b"\r", b"\x1b"
 
 
 class Archives(unittest.TestCase):
@@ -29,9 +30,14 @@ class Archives(unittest.TestCase):
         self.raw = self.root / "raw.data"
         self.raw.write_bytes(bytes(range(32)))
 
-    def start(self, *args, pause_output=False):
+    def start(self, *args, pause_output=False, watch_tty=False):
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
+        if watch_tty:
+            # Keep a slave open to inspect its mode even after Nekogen exits.
+            self.tty = os.dup(slave)
+            self.addCleanup(os.close, self.tty)
+            self.initial_mode = termios.tcgetattr(slave)
         if pause_output:
             self.slave = os.dup(slave)
             termios.tcflow(slave, termios.TCOOFF)
@@ -63,6 +69,14 @@ class Archives(unittest.TestCase):
     def answer(self, text, reply):
         self.expect(text)
         os.write(self.fd, reply + b"\n")
+
+    def press(self, prompt, keys):
+        self.expect(prompt)
+        os.write(self.fd, keys)
+
+    def finish_menu(self):
+        self.assertEqual(self.proc.wait(timeout=5), 0)
+        self.assertEqual(termios.tcgetattr(self.tty), self.initial_mode)
 
     def run_args(self, name, score, contributor):
         mock = Path(__file__).resolve().with_name("terminal.py")
@@ -404,6 +418,234 @@ class Archives(unittest.TestCase):
             self.check_pair(current, not merge)
             self.check_archive(output / "exports" / f"{data.stem}.zip",
                                data, data.with_suffix(".meta.json"))
+
+    def quit_to_picker(self, name, interrupt=False):
+        self.start(*self.run_args(name, 9, "Zoe"), watch_tty=True)
+        deadline = time.monotonic() + 8
+        while not any(self.root.glob(f"{name}.*")):
+            self.assertTrue(time.monotonic() < deadline and self.proc.poll() is None)
+            time.sleep(.01)
+        if interrupt:
+            self.proc.send_signal(signal.SIGINT)
+        else:
+            os.write(self.fd, b"q\n")
+        self.expect(b"Merge this run")
+        (current,) = (self.root / "output").glob(f"{name}_*.data")
+        return current
+
+    def test_keyboard_subset_merge_and_cleanup(self):
+        untouched = self.generate("c", 3, "Cora")
+        first = self.generate("a", 1, "Ari")
+        second = self.generate("b", 2, "Bob")
+        current = self.quit_to_picker("current")
+        out = current.parent / "exports" / f"{current.stem}_merged.data"
+        # Select B, then A. The merge still puts the current run first and
+        # orders the selected files by name, independent of toggle order.
+        os.write(self.fd, DOWN + b" " + UP + b" " + ENTER)
+        self.press(b"Write merged JSON?", UP + ENTER)
+        self.press(b"Compress now?", UP * 2 + ENTER)
+        self.expect(DELETE)
+        self.check_metadata(out, [current, first, second], "Zoe & Ari & Bob")
+        os.write(self.fd, UP + ENTER)
+        self.finish_menu()
+        self.check_archive(out.with_suffix(".zip"), out, out.with_suffix(".meta.json"))
+        for source in (first, second, current):
+            self.check_pair(source, False)
+        self.check_pair(untouched, True)
+
+    def test_interrupt_select_all_and_escape_cleanup(self):
+        first = self.generate("a", 1, "Ari")
+        second = self.generate("b", 2, "Bob")
+        current = self.quit_to_picker("current", interrupt=True)
+        out = current.parent / "exports" / f"{current.stem}_merged.data"
+        os.write(self.fd, b"A" + ENTER)
+        self.press(b"Write merged JSON?", UP + ENTER)
+        self.press(b"Compress now?", UP + ENTER)
+        self.press(DELETE, UP + ESC)  # Highlighting Yes does not authorize deletion.
+        self.finish_menu()
+        for source in (first, second, current):
+            self.check_pair(source, True)
+        self.check_metadata(out, [current, first, second], "Zoe & Ari & Bob")
+        self.check_archive(out.with_suffix(".zip"), out)
+
+    def test_skip_picker_with_empty_selection_or_escape(self):
+        earlier = self.generate("a", 1, "Ari")
+        for name, keys in (("empty", ENTER), ("clear", b"AA" + ENTER), ("escape", b" " + ESC)):
+            with self.subTest(name=name):
+                current = self.quit_to_picker(name)
+                os.write(self.fd, keys)
+                self.press(b"Compress now?", ENTER)
+                self.finish_menu()
+                self.assertNotIn(b"Write merged JSON?", self.transcript)
+                self.assertFalse((current.parent / "exports").exists())
+                self.check_pair(current, True)
+                self.check_pair(earlier, True)
+
+    def test_keyboard_cli_skip_json_and_compress_data(self):
+        source = self.generate("a", 1, "Ari")
+        out = self.root / "merged.data"
+        self.start("merge", out, source, watch_tty=True)
+        self.press(b"Write merged JSON?", UP + ESC)
+        self.press(b"Compress now? [y/N]", UP + ENTER)
+        self.press(DELETE, ENTER)
+        self.finish_menu()
+        self.check_pair(source, True)
+        self.assertFalse(out.with_suffix(".meta.json").exists())
+        self.check_archive(out.with_suffix(".zip"), out)
+
+    def test_interrupt_picker_restores_terminal(self):
+        earlier = self.generate("a", 1, "Ari")
+        current = self.quit_to_picker("current")
+        self.proc.send_signal(signal.SIGINT)  # No further input to unblock a reader.
+        self.expect(b"Optional export cancelled")
+        self.finish_menu()
+        self.check_pair(current, True)
+        self.check_pair(earlier, True)
+        self.assertFalse((current.parent / "exports").exists())
+
+    def test_select_cli_page_boundary_and_totals(self):
+        files = [self.root / f"batch-{i:02}.data" for i in range(18)]
+        for i, path in enumerate(files):
+            path.write_bytes(bytes([i]) * (32 * (i + 1)))
+        out = self.root / "mixed.data"
+        self.start("merge", out, "--select", *files, watch_tty=True)
+        self.expect(b"Select datasets to merge")
+        os.write(self.fd, b" " + UP + b" ")
+        self.expect(b"batch-17.data")
+        self.expect(b"2 selected")
+        self.expect(b"19 positions")
+        self.expect(b"608 B")
+        os.write(self.fd, ENTER)
+        self.press(b"Write merged JSON?", ENTER)
+        self.press(b"Compress now? [y/N]", ENTER)
+        self.finish_menu()
+        self.assertEqual(out.read_bytes(), files[0].read_bytes() + files[-1].read_bytes())
+
+    def test_select_cli_never_merges_on_cancel_or_redirection(self):
+        out = self.root / "existing.data"
+        out.write_bytes(b"keep")
+        args = ["merge", "--select", out, self.raw]
+        for keys in (b" " + ESC, ENTER):
+            self.start(*args, watch_tty=True)
+            self.press(b"Select datasets to merge", keys)
+            self.finish_menu()
+            self.assertEqual(out.read_bytes(), b"keep")
+        for extra in ([], ["--no-prompt"]):
+            res = subprocess.run([binary, *args, *extra], input=b"A\n", capture_output=True, timeout=5)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(out.read_bytes(), b"keep")
+
+    def test_cleanup_requires_explicit_yes(self):
+        replies = (b"n ", b"no ", b"y\x7f", b" ", b"ay", b"n\t", b"y es",
+                   b"y\x1b[3~", b"y\t", b"y\x1b[Z")
+        for index, reply in enumerate(replies):
+            with self.subTest(reply=reply):
+                source = self.generate(f"keep{index}", 1, "A")
+                out = self.root / "merged.data"
+                self.start("merge", out, source)
+                self.answer(b"Write merged JSON?", b"n")
+                self.answer(b"Compress now? [y/N]", b"n")
+                self.answer(DELETE, reply)
+                self.assertEqual(self.proc.wait(timeout=5), 0)
+                self.check_pair(source, True)
+
+    def test_select_protects_unselected_inputs(self):
+        other = self.root / "other.data"
+        other.write_bytes(b"z" * 32)
+        alias = self.root / "alias.data"
+        os.link(other, alias)
+        for out in (other, alias, self.root / "missing" / ".." / other.name):
+            with self.subTest(out=out):
+                self.start("merge", out, "--select", self.raw, other)
+                self.press(b"Select datasets to merge", b" \rn\r\r")
+                self.assertNotEqual(self.proc.wait(timeout=5), 0)
+                self.assertEqual(out.read_bytes(), b"z" * 32)
+
+    def test_cleanup_requires_fresh_consent_after_paste(self):
+        source = self.generate("keep", 1, "A")
+        for i, paste in enumerate((b"n\r\ny\r\n", b"n\nn\ny\n")):
+            with self.subTest(paste=paste):
+                out = self.root / f"merged{i}.data"
+                self.start("merge", out, source)
+                self.press(b"Write merged JSON?", paste)
+                # A queued affirmative answer must never confirm deletion.
+                self.answer(DELETE, b"n")
+                self.assertEqual(self.proc.wait(timeout=5), 0)
+                self.check_pair(source, True)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Uses Linux PTY output flow control")
+    def test_cleanup_ignores_answers_while_prompt_is_blocked(self):
+        source = self.generate("keep", 1, "A")
+        self.start("merge", self.root / "out.data", source, watch_tty=True)
+        self.answer(b"Write merged JSON?", b"n")
+        self.answer(b"Compress now?", b"n")
+        self.expect(b"Only these original files")
+        termios.tcflow(self.tty, termios.TCOOFF)
+        try:
+            time.sleep(.1)
+            while select.select([self.fd], [], [], 0)[0]:
+                self.transcript.extend(os.read(self.fd, 8192))
+            self.assertNotIn(DELETE, self.transcript)
+            # Resume immediately. The reader may not have seen this yet.
+            os.write(self.fd, b"y\r")
+        finally:
+            termios.tcflow(self.tty, termios.TCOON)
+        self.answer(DELETE, b"n")
+        self.finish_menu()
+        self.check_pair(source, True)
+
+    def test_invalid_reply_does_not_shift_following_answers(self):
+        source = self.generate("keep", 1, "A")
+        out = self.root / "out.data"
+        self.start("merge", out, source)
+        self.press(b"Write merged JSON?", b"x\rn\ry\rn\r")
+        self.answer(DELETE, b"n")
+        self.assertEqual(self.proc.wait(timeout=5), 0)
+        self.check_pair(source, True)
+        self.check_archive(out.with_suffix(".zip"), out)
+
+    def test_select_rejects_late_same_size_replacement(self):
+        first = self.root / "first.data"
+        with first.open("wb") as f:
+            f.truncate(64 << 20)
+        out = self.root / "out.data"
+        out.write_bytes(b"keep")
+        replacement = self.root / "new"
+        replacement.write_bytes(b"z" * 32)
+        self.start("merge", out, "--select", first, self.raw)
+        self.press(b"Select datasets to merge", b"A\rn\rn\r")
+        deadline = time.monotonic() + 5
+        while not list(self.root.glob(".tmp*")):
+            self.assertTrue(self.proc.poll() is None and time.monotonic() < deadline)
+        os.replace(replacement, self.raw)
+        self.assertNotEqual(self.proc.wait(timeout=6), 0)
+        self.assertEqual(out.read_bytes(), b"keep")
+        self.assertEqual(self.raw.read_bytes(), b"z" * 32)
+        self.assertFalse(list(self.root.glob(".tmp*")))
+
+    def test_select_rejects_pipe_substitution_without_waiting(self):
+        out = self.root / "existing.data"
+        out.write_bytes(b"keep")
+        self.start("merge", out, "--select", self.raw, watch_tty=True)
+        self.expect(b"Select datasets to merge")
+        self.raw.unlink()
+        os.mkfifo(self.raw)
+        os.write(self.fd, b" \r")
+        self.assertNotEqual(self.proc.wait(timeout=2), 0)
+        self.assertEqual(out.read_bytes(), b"keep")
+        self.assertEqual(termios.tcgetattr(self.tty), self.initial_mode)
+
+    def test_select_rejects_replaced_input(self):
+        out = self.root / "out.data"
+        self.start("merge", out, "--select", self.raw)
+        self.expect(b"Select datasets to merge")
+        replacement = self.root / "replacement"
+        replacement.write_bytes(b"b" * 64)
+        os.replace(replacement, self.raw)
+        os.write(self.fd, b" \rn\rn\r")
+        self.assertNotEqual(self.proc.wait(timeout=5), 0)
+        self.assertFalse(out.exists())
+        self.assertEqual(self.raw.read_bytes(), b"b" * 64)
 
     def test_raw_inputs_and_choices(self):
         cases = [(b"n", b"y"), (b"y", b"2"), (b"n", b""), (b"y", b"y")]
