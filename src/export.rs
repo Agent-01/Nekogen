@@ -258,7 +258,7 @@ pub(crate) fn write_zip(
 ) -> Result<(), String> {
     check_cancelled(cancelled)?;
     validate_input(input)?;
-    write_new(
+    let checksum = write_new(
         destination,
         cancelled,
         || Ok(()),
@@ -294,11 +294,19 @@ pub(crate) fn write_zip(
                 }
             }
             check_cancelled(cancelled)?;
-            zip.finish()
+            // ZIP rewrites headers as it seeks. Hash the finalized file, not
+            // the sequence of writes, before exposing it under the final name.
+            let writer = zip
+                .finish()
                 .map_err(|e| format!("Failed finishing ZIP: {e}"))?;
-            Ok(())
+            writer
+                .flush()
+                .map_err(|e| format!("Failed flushing ZIP: {e}"))?;
+            crate::zip_checksum::measure(writer.get_ref(), &mut buf, cancelled)
         },
-    )
+    )?;
+    checksum.record(input, destination, json.map(|(_, bytes)| bytes), cancelled);
+    Ok(())
 }
 
 #[cfg(test)]

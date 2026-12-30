@@ -61,44 +61,102 @@ impl Original {
     }
 }
 
-// Capture both identities before reading any data. A file arriving after a
-// merge, even a byte-for-byte copy, cannot authorize metadata or deletion.
+// Capture identities before the merge. Neither a late ZIP nor a replacement
+// checksum record can authorize deletion.
+#[derive(Clone, Debug)]
+struct Archive {
+    zip: Original,
+    receipt: Original,
+}
+
+impl Archive {
+    fn snapshot(data: &Path, path: &Path) -> Option<Self> {
+        let zip = Original::snapshot(path)?;
+        let receipt = Original::snapshot(&crate::zip_checksum::receipt_path(data, path)?)?;
+        Some(Self { zip, receipt })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Originals {
     data: Original,
-    json: Original,
+    json: Option<Original>,
+    archives: Vec<Archive>,
 }
 
 impl Originals {
     pub(crate) fn snapshot(path: &Path) -> Option<Box<Self>> {
+        let data = Original::snapshot(path)?;
+        let json = Original::snapshot(&companion(path, "meta.json"));
+        let mut archives = Vec::new();
+        // CLI exports are siblings. Single-run archives go in exports/.
+        let zip = companion(path, "zip");
+        if let Some(archive) = Archive::snapshot(path, &zip) {
+            archives.push(archive);
+        }
+        let exports = path.with_file_name("exports");
+        if exports.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            if let Some(archive) = Archive::snapshot(path, &exports.join(zip.file_name()?)) {
+                archives.push(archive);
+            }
+        }
+        if json.is_none() && archives.is_empty() {
+            return None;
+        }
         Some(Box::new(Self {
-            data: Original::snapshot(path)?,
-            json: Original::snapshot(&companion(path, "meta.json"))?,
+            data,
+            json,
+            archives,
         }))
     }
 
     pub(crate) fn matches(&self, path: &Path) -> bool {
-        self.data.matches(path, false) && self.json.matches(&companion(path, "meta.json"), false)
+        self.data.matches(path, false)
+            && self
+                .json
+                .as_ref()
+                .is_some_and(|json| json.matches(&companion(path, "meta.json"), false))
     }
 }
 
 #[derive(Clone, Copy)]
+enum Kind {
+    Dataset,
+    Archive,
+}
+
+// A picker row always describes two files. The checksum for a ZIP lives in
+// private user state, possibly on a different volume from the archive.
+#[derive(Clone, Copy)]
 pub(crate) struct Pair<'a> {
-    data: &'a Original,
-    json: &'a Original,
+    file: &'a Original,
+    sidecar: &'a Original,
     input: &'a Dataset,
+    kind: Kind,
 }
 
 impl Pair<'_> {
     pub(crate) fn path(&self) -> &Path {
-        &self.data.path
+        &self.file.path
+    }
+
+    pub(crate) fn is_zip(&self) -> bool {
+        matches!(self.kind, Kind::Archive)
     }
 
     pub(crate) fn bytes(&self) -> u64 {
-        self.data
+        self.file
             .initial
             .len()
-            .saturating_add(self.json.initial.len())
+            .saturating_add(self.sidecar.initial.len())
+    }
+
+    fn verify_zip(&self, buf: &mut [u8], cancelled: &AtomicBool) -> Result<(), String> {
+        self.file.check(false)?;
+        self.sidecar.check(false)?;
+        crate::zip_checksum::verify(self.input, self.path(), &self.sidecar.path, buf, cancelled)?;
+        self.file.check(false)?;
+        self.sidecar.check(false)
     }
 }
 
@@ -108,26 +166,68 @@ pub(crate) fn candidates<'a>(
 ) -> Result<Vec<Pair<'a>>, String> {
     let mut seen = HashSet::new();
     let mut pairs = Vec::new();
+    let mut archives = Vec::new();
+    let mut buf = Vec::new();
     for input in inputs {
         check_cancelled(cancelled)?;
-        if input.bytes == 0 || input.path.extension().is_none_or(|e| e != "data") {
-            continue;
-        }
         let Some(originals) = input.originals.as_deref() else {
             continue;
         };
-        let Originals { data, json } = originals;
-        if data.initial.len() == input.bytes && matching_pair(input) && seen.insert(&data.path) {
-            pairs.push(Pair { data, json, input });
+        let Originals {
+            data,
+            json,
+            archives: snapshots,
+        } = originals;
+        if data.initial.len() != input.bytes || !data.matches(&input.path, false) {
+            continue;
+        }
+        // Only original data/metadata pairs require a nonempty .data file.
+        // CLI archives are bound to the actual input, including custom names.
+        if let Some(json) = json {
+            if input.bytes > 0
+                && input.path.extension().is_some_and(|e| e == "data")
+                && matching_pair(input)
+                && seen.insert(&data.path)
+            {
+                pairs.push(Pair {
+                    file: data,
+                    sidecar: json,
+                    input,
+                    kind: Kind::Dataset,
+                });
+            }
+        }
+        for snapshot in snapshots {
+            if !seen.insert(&snapshot.zip.path) {
+                continue;
+            }
+            if buf.is_empty() {
+                println!("Checking previous ZIP checksums...");
+                buf.resize(STREAM_BYTES, 0);
+            }
+            let pair = Pair {
+                file: &snapshot.zip,
+                sidecar: &snapshot.receipt,
+                input,
+                kind: Kind::Archive,
+            };
+            if let Err(error) = pair.verify_zip(&mut buf, cancelled) {
+                check_cancelled(cancelled)?;
+                eprintln!("Keeping unverified ZIP {:?} ({error}).", pair.path());
+            } else {
+                archives.push(pair);
+            }
         }
     }
+    // Keep the existing data row order and allow ZIPs to be checked separately.
+    pairs.extend(archives);
     Ok(pairs)
 }
 
 pub(crate) fn list(pairs: &[Pair]) {
     println!("Only these original files will be permanently deleted:");
     for pair in pairs {
-        println!("  {:?} and {:?}", pair.data.path, pair.json.path);
+        println!("  {:?} and {:?}", pair.file.path, pair.sidecar.path);
     }
 }
 
@@ -154,22 +254,26 @@ fn staging_dir(path: &Path) -> Result<PathBuf, String> {
 // cancellation, without overwriting another file that arrived at the old path.
 struct Staged<'a> {
     dir: PathBuf,
+    sidecar_dir: Option<PathBuf>,
     moved: Vec<(&'a Original, PathBuf)>,
 }
 
 impl<'a> Staged<'a> {
     fn stage(pair: &Pair<'a>, moved_ids: &mut HashSet<(u64, u64)>) -> Result<Self, String> {
         let mut stage = Self {
-            dir: staging_dir(&pair.data.path)?,
+            dir: staging_dir(pair.path())?,
+            sidecar_dir: None,
             moved: Vec::new(),
         };
-        for original in [pair.json, pair.data] {
+        if pair.sidecar.path.parent() != pair.path().parent() {
+            stage.sidecar_dir = Some(staging_dir(&pair.sidecar.path)?);
+        }
+        let sidecar_dir = stage.sidecar_dir.as_ref().unwrap_or(&stage.dir);
+        for (original, directory) in [(pair.sidecar, sidecar_dir), (pair.file, &stage.dir)] {
             // A rename updates ctime for every name of a hard-linked file.
             // Ignore that field only for identities we have already moved.
             original.check(!moved_ids.insert(original.id))?;
-            let target = stage
-                .dir
-                .join(original.path.file_name().ok_or("Missing file name")?);
+            let target = directory.join(original.path.file_name().ok_or("Missing file name")?);
             fs::rename(&original.path, &target)
                 .map_err(|e| format!("Cannot stage '{}': {e}", original.path.display()))?;
             stage.moved.push((original, target));
@@ -222,6 +326,9 @@ impl Drop for Staged<'_> {
                     path.display()
                 );
             }
+        }
+        if let Some(dir) = &self.sidecar_dir {
+            let _ = fs::remove_dir(dir);
         }
         let _ = fs::remove_dir(&self.dir);
     }
@@ -289,14 +396,27 @@ pub(crate) fn remove_originals(
     file.try_lock_shared()
         .map_err(|e| format!("Cannot lock merged data for cleanup: {e}"))?;
     let mut buf = vec![0; STREAM_BYTES];
+    let mut verified = HashSet::new();
     for pair in pairs {
         check_cancelled(cancelled)?;
-        pair.data.check(false)?;
-        pair.json.check(false)?;
-        pair.input
-            .stream_verified(&mut buf, cancelled, |_| Ok(()))?;
-        if !matching_pair(pair.input) {
-            return Err(format!("Metadata changed: '{}'", pair.json.path.display()));
+        let input = pair.input;
+        let data = &input
+            .originals
+            .as_ref()
+            .ok_or("Missing source identity")?
+            .data;
+        data.check(false)?;
+        if verified.insert(&data.path) {
+            input.stream_verified(&mut buf, cancelled, |_| Ok(()))?;
+            data.check(false)?;
+        }
+        if pair.is_zip() {
+            pair.verify_zip(&mut buf, cancelled)?;
+        } else if !matching_pair(input) {
+            return Err(format!(
+                "Metadata changed: '{}'",
+                pair.sidecar.path.display()
+            ));
         }
     }
 
@@ -352,7 +472,16 @@ pub(crate) fn remove_originals(
     fs::remove_dir(&dir)
         .map_err(|e| format!("Check the cleanup directory '{}': {e}", dir.display()))?;
     result?;
-    println!("Deleted {} original data and JSON pair(s).", pairs.len());
+    let zips = pairs.iter().filter(|pair| pair.is_zip()).count();
+    if zips < pairs.len() {
+        println!(
+            "Deleted {} original data and JSON pair(s).",
+            pairs.len() - zips
+        );
+    }
+    if zips > 0 {
+        println!("Deleted {zips} ZIP archive(s) and their checksum records.");
+    }
     Ok(())
 }
 
@@ -382,6 +511,54 @@ mod tests {
     }
 
     #[test]
+    fn staging_restores_zip_and_receipt_in_separate_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let zip = root.path().join("previous.zip");
+        let record = state.path().join("checksum.json");
+        fs::write(&zip, b"archive").unwrap();
+        fs::write(&record, b"receipt").unwrap();
+        let input = Dataset {
+            path: root.path().join("previous.data"),
+            lineage: Default::default(),
+            originals: None,
+            bytes: 32,
+            sha256: String::new(),
+        };
+        let pair = Pair {
+            file: &Original::snapshot(&zip).unwrap(),
+            sidecar: &Original::snapshot(&record).unwrap(),
+            input: &input,
+            kind: Kind::Archive,
+        };
+        {
+            let staged = Staged::stage(&pair, &mut HashSet::new()).unwrap();
+            assert!(!zip.exists() && !record.exists());
+            assert!(staged.dir.starts_with(root.path().canonicalize().unwrap()));
+            assert!(staged
+                .sidecar_dir
+                .as_ref()
+                .unwrap()
+                .starts_with(state.path().canonicalize().unwrap()));
+            // Dropping the plan before deletion simulates cancellation.
+        }
+        assert_eq!(fs::read(&record).unwrap(), b"receipt");
+        assert_eq!(fs::read(&zip).unwrap(), b"archive");
+        let pair = Pair {
+            file: &Original::snapshot(&zip).unwrap(),
+            sidecar: &Original::snapshot(&record).unwrap(),
+            ..pair
+        };
+        fs::write(&zip, b"replacement").unwrap();
+        assert!(Staged::stage(&pair, &mut HashSet::new()).is_err());
+        assert_eq!(fs::read(&record).unwrap(), b"receipt");
+        assert_eq!(fs::read(&zip).unwrap(), b"replacement");
+        for directory in [state.path(), root.path()] {
+            assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
     fn staging_rolls_back_on_conflict_without_replacing_a_new_file() {
         let root = tempfile::tempdir().unwrap();
         let data = root.path().join("source.data");
@@ -389,8 +566,9 @@ mod tests {
         fs::write(&data, [1; 32]).unwrap();
         fs::write(&json, b"metadata").unwrap();
         let pair = Pair {
-            data: &Original::snapshot(&data).unwrap(),
-            json: &Original::snapshot(&json).unwrap(),
+            file: &Original::snapshot(&data).unwrap(),
+            sidecar: &Original::snapshot(&json).unwrap(),
+            kind: Kind::Dataset,
             input: &Dataset {
                 path: data.clone(),
                 lineage: Default::default(),
@@ -407,8 +585,9 @@ mod tests {
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
 
         let pair = Pair {
-            data: &Original::snapshot(&data).unwrap(),
-            json: &Original::snapshot(&json).unwrap(),
+            file: &Original::snapshot(&data).unwrap(),
+            sidecar: &Original::snapshot(&json).unwrap(),
+            kind: Kind::Dataset,
             ..pair
         };
         let staged = Staged::stage(&pair, &mut HashSet::new()).unwrap();

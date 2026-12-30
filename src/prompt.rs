@@ -157,7 +157,11 @@ fn offer_cleanup(
             let name = common
                 .and_then(|dir| path.strip_prefix(dir).ok())
                 .unwrap_or(path);
-            FileChoice::new(&name.to_string_lossy(), pair.bytes())
+            if pair.is_zip() {
+                FileChoice::new(&format!("ZIP  {}", name.display()), pair.bytes())
+            } else {
+                FileChoice::new(&name.to_string_lossy(), pair.bytes())
+            }
         })
         .collect();
     let checked = menu::select_files(input, &files, FileAction::Cleanup, cancelled)?;
@@ -170,7 +174,12 @@ fn offer_cleanup(
     let selected: Vec<_> = checked.into_iter().map(|i| pairs[i]).collect();
     check_cancelled(cancelled)?;
     crate::cleanup::list(&selected);
-    if confirm(Confirmation::Cleanup, input, cancelled)? {
+    let question = if selected.iter().any(|pair| pair.is_zip()) {
+        Confirmation::CleanupFiles
+    } else {
+        Confirmation::Cleanup
+    };
+    if confirm(question, input, cancelled)? {
         crate::cleanup::remove_originals(merged, &selected, cancelled)?;
     }
     Ok(())

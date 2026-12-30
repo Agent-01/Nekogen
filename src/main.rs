@@ -17,6 +17,7 @@ mod space;
 mod tools;
 mod uci;
 mod writer;
+mod zip_checksum;
 
 use clap::{Parser, Subcommand};
 use config::{preset_config_toml, Config, EngineConfig, LabelMode, MatchupConfig, Variant};

@@ -91,6 +91,7 @@ pub(crate) enum Confirmation {
     WriteJson,
     Compress,
     Cleanup,
+    CleanupFiles,
 }
 
 pub(crate) fn confirm(
@@ -102,12 +103,14 @@ pub(crate) fn confirm(
         Confirmation::WriteJson => "Write merged JSON?",
         Confirmation::Compress => "Compress now?",
         Confirmation::Cleanup => "Delete original data and JSON pairs?",
+        Confirmation::CleanupFiles => "Delete selected files?",
     };
     let mut menu = Menu::new(
         format!("{question}{CONFIRM_HINT}"),
         Options::Single(&["Yes", "No"]),
     );
-    menu.require_fresh_answer = matches!(choice, Confirmation::Cleanup);
+    menu.require_fresh_answer =
+        matches!(choice, Confirmation::Cleanup | Confirmation::CleanupFiles);
     Ok(input.ask(&mut menu, cancelled)? && menu.cursor == 0)
 }
 
@@ -433,11 +436,14 @@ impl<'a> Menu<'a> {
         let mut rows = Vec::new();
         if cleanup {
             // This notice is flushed before accepting input for the picker.
-            rows.push(
-                style("Each row pairs .data with .meta.json")
-                    .dim()
-                    .to_string(),
-            );
+            let has_zip = matches!(&self.options, Options::Files { files, .. }
+                if files.iter().any(|f| f.name.ends_with(".zip")));
+            let note = if has_zip {
+                "Data includes JSON · ZIPs include their checksum records"
+            } else {
+                "Each row pairs .data with .meta.json"
+            };
+            rows.push(style(note).dim().to_string());
         }
         rows.push(title);
         if multi {

@@ -24,7 +24,7 @@ toml = "0.8"
 zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.32", features = ["poll", "signal", "process", "term"] }
+nix = { version = "0.32", features = ["poll", "signal", "process", "term", "user"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }

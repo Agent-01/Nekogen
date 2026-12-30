@@ -20,6 +20,7 @@ import zipfile
 
 CLEANUP = b"Select original datasets to delete"
 DELETE = b"Delete original data and JSON pairs? [y/N]"
+DELETE_FILES = b"Delete selected files? [y/N]"
 UP, DOWN, ENTER, ESC = b"\x1b[A", b"\x1b[B", b"\r", b"\x1b"
 
 
@@ -28,6 +29,10 @@ class Archives(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+        # Keep even successful checksum records out of the developer's account.
+        self.env = dict(os.environ, HOME=str(self.root), XDG_STATE_HOME=str(self.root / "state"))
+        self.receipts = self.root / ("Library/Application Support/Nekogen/zip-checksums"
+                                     if sys.platform == "darwin" else "state/nekogen/zip-checksums")
         self.raw = self.root / "raw.data"
         self.raw.write_bytes(bytes(range(32)))
 
@@ -43,7 +48,7 @@ class Archives(unittest.TestCase):
             self.slave = os.dup(slave)
             termios.tcflow(slave, termios.TCOOFF)
         try:
-            self.proc = subprocess.Popen([binary, *args], cwd=self.root,
+            self.proc = subprocess.Popen([binary, *args], cwd=self.root, env=self.env,
                                          stdin=slave, stdout=slave, stderr=slave)
         finally:
             os.close(slave)
@@ -99,7 +104,7 @@ class Archives(unittest.TestCase):
 
     def generate(self, name, score, contributor):
         args = self.run_args(name, score, contributor)
-        subprocess.run([binary, *args, "--max-games", "1"], cwd=self.root,
+        subprocess.run([binary, *args, "--max-games", "1"], cwd=self.root, env=self.env,
                        stdin=subprocess.DEVNULL, capture_output=True, timeout=8, check=True)
         (data,) = (self.root / "output").glob(f"{name}_*.data")
         return data
@@ -428,8 +433,8 @@ class Archives(unittest.TestCase):
             self.check_archive(output / "exports" / f"{data.stem}.zip",
                                data, data.with_suffix(".meta.json"))
 
-    def quit_to_picker(self, name, interrupt=False):
-        self.start(*self.run_args(name, 9, "Zoe"), watch_tty=True)
+    def quit_to_picker(self, name, interrupt=False, score=9):
+        self.start(*self.run_args(name, score, "Zoe"), watch_tty=True)
         deadline = time.monotonic() + 8
         while not any(self.root.glob(f"{name}.*")):
             self.assertTrue(time.monotonic() < deadline and self.proc.poll() is None)
@@ -744,6 +749,170 @@ class Archives(unittest.TestCase):
             res = subprocess.run([binary, *args, *extra], input=b"A\n", capture_output=True, timeout=5)
             self.assertNotEqual(res.returncode, 0)
             self.assertEqual(out.read_bytes(), b"keep")
+
+    def check_zip_receipt(self, archive, data, include_json=True):
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        records = {p: json.loads(p.read_text()) for p in self.receipts.glob("*.json")}
+        matches = [p for p, r in records.items() if r["zip_sha256"] == digest]
+        self.assertEqual(len(matches), 1, archive)
+        receipt = matches[0]
+        record = records[receipt]
+        self.assertEqual(record["zip_bytes"], archive.stat().st_size)
+        self.assertEqual(record["data_bytes"], data.stat().st_size)
+        self.assertEqual(record["data_sha256"], hashlib.sha256(data.read_bytes()).hexdigest())
+        meta = data.with_suffix(".meta.json")
+        self.assertEqual(record["meta_sha256"],
+                         hashlib.sha256(meta.read_bytes()).hexdigest() if include_json else None)
+        return receipt
+
+    def archived_source(self, name, include_json=True):
+        data = self.root / name / f"{name}.data"
+        archive = data.with_suffix(".zip")
+        meta = data.with_suffix(".meta.json")
+        self.start("merge", data, self.raw, watch_tty=True)
+        self.answer(b"Write merged JSON?", b"y")
+        self.answer(b"Compress now?", b"1" if include_json else b"2")
+        self.finish_menu()
+        self.assertCountEqual(data.parent.iterdir(), [data, meta, archive])
+        self.check_archive(archive, data, *([meta] if include_json else []))
+        return data, archive, self.check_zip_receipt(archive, data, include_json)
+
+    def start_zip_cleanup(self, source):
+        out = self.root / "next.data"
+        self.start("merge", out, source, watch_tty=True)
+        self.answer(b"Write merged JSON?", b"n")
+        self.answer(b"Compress now?", b"n")
+        self.expect(CLEANUP)
+        return out
+
+    def test_zip_only_requires_fresh_consent(self):
+        source, archive, receipt = self.archived_source("data-only", include_json=False)
+        for consent in (False, True):
+            out = self.start_zip_cleanup(source)
+            # Wrap to the last row. A pasted yes cannot confirm this selection.
+            os.write(self.fd, UP + b" " + ENTER + (b"" if consent else b"yes\r"))
+            self.press(DELETE_FILES, b"yes\r" if consent else ENTER)
+            self.finish_menu()
+            self.check_pair(source, True)
+            self.assertEqual(out.read_bytes(), source.read_bytes())
+            self.assertEqual(archive.exists(), not consent)
+            self.assertEqual(receipt.exists(), not consent)
+
+    def test_zip_unchecked_keeps_archive_and_receipt(self):
+        source, archive, receipt = self.archived_source("keep")
+        originals = {p: p.read_bytes() for p in (archive, receipt)}
+        self.start_zip_cleanup(source)
+        os.write(self.fd, b" " + ENTER)
+        self.answer(DELETE, b"yes")
+        self.finish_menu()
+        self.check_pair(source, False)
+        for path, expected in originals.items():
+            self.assertEqual(path.read_bytes(), expected)
+
+    def test_zip_without_source_json_can_be_removed_independently(self):
+        for name in ("plain.data", "other.bin", "upper.DATA", "bare", "empty.data"):
+            with self.subTest(name=name):
+                data = self.root / name
+                if name == "empty.data":
+                    self.raw.write_bytes(b"")
+                archive = (data.with_suffix(".zip") if data.suffix == ".data"
+                           else data.with_name(data.name + ".zip"))
+                self.start("merge", data, self.raw, watch_tty=True)
+                self.answer(b"Write merged JSON?", b"n")
+                self.answer(b"Compress now?", b"y")
+                self.finish_menu()
+                receipt = self.check_zip_receipt(archive, data, include_json=False)
+                self.start_zip_cleanup(data)
+                os.write(self.fd, b"A" + ENTER)
+                self.answer(DELETE_FILES, b"y")
+                self.finish_menu()
+                self.assertFalse(archive.exists())
+                self.assertFalse(receipt.exists())
+                self.assertFalse(data.with_suffix(".meta.json").exists())
+                self.assertEqual(data.read_bytes(), self.raw.read_bytes())
+
+    def test_zip_cleanup_all_on_later_quit(self):
+        seed = self.generate("seed", 1, "A")
+        previous = self.quit_to_picker("previous", score=2)
+        os.write(self.fd, ENTER)  # Skip merging on this run.
+        self.answer(b"Compress now?", b"1")
+        self.finish_menu()
+        exports = previous.parent / "exports"
+        archive = exports / f"{previous.stem}.zip"
+        self.assertCountEqual(exports.iterdir(), [archive])
+        receipt = self.check_zip_receipt(archive, previous)
+        # A byte-identical copy at another path is unrelated to this merge.
+        unrelated = exports / "unrelated.zip"
+        original = archive.read_bytes()
+        unrelated.write_bytes(original)
+        current = self.quit_to_picker("current", score=3)
+        merged = exports / f"{current.stem}_merged.data"
+        expected = current.read_bytes() + previous.read_bytes() + seed.read_bytes()
+        os.write(self.fd, b"A" + ENTER)
+        self.answer(b"Write merged JSON?", b"y")
+        self.answer(b"Compress now?", b"1")
+        self.press(CLEANUP, b"A" + ENTER)
+        self.answer(DELETE_FILES, b"yes")
+        self.finish_menu()
+        for path in (seed, previous, current):
+            self.check_pair(path, False)
+        self.assertFalse(archive.exists())
+        self.assertFalse(receipt.exists())
+        self.assertEqual(unrelated.read_bytes(), original)
+        self.assertEqual(merged.read_bytes(), expected)
+        self.check_archive(merged.with_suffix(".zip"), merged, merged.with_suffix(".meta.json"))
+        self.check_zip_receipt(merged.with_suffix(".zip"), merged)
+
+    def test_zip_unverified_archives_are_excluded(self):
+        for case in ("missing_receipt", "bad_receipt", "archive", "data", "metadata"):
+            with self.subTest(case=case):
+                source, archive, receipt = self.archived_source(case, include_json=case != "data")
+                if case == "missing_receipt":
+                    receipt.unlink()
+                elif case == "bad_receipt":
+                    record = json.loads(receipt.read_text())
+                    record["zip_sha256"] = "0" * 64
+                    receipt.write_text(json.dumps(record))
+                elif case == "archive":
+                    stamp = archive.stat()
+                    archive.write_bytes(b"x" * stamp.st_size)
+                    os.utime(archive, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                else:
+                    # The pair is still valid for merging but the old ZIP no
+                    # longer represents the source now at this path.
+                    meta = source.with_suffix(".meta.json")
+                    info = json.loads(meta.read_text())
+                    if case == "data":
+                        source.write_bytes(b"z" * source.stat().st_size)
+                        info["sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+                    else:
+                        info["contributor"] = "Changed contributor"
+                    meta.write_text(json.dumps(info))
+                original = archive.read_bytes()
+                self.start_zip_cleanup(source)
+                os.write(self.fd, b"A" + ENTER)
+                self.answer(DELETE, b"yes")
+                self.finish_menu()
+                self.check_pair(source, False)
+                self.assertEqual(archive.read_bytes(), original)
+
+    def test_zip_changed_after_selection_blocks_cleanup(self):
+        for case in ("archive", "receipt"):
+            with self.subTest(case=case):
+                source, archive, receipt = self.archived_source(case)
+                out = self.start_zip_cleanup(source)
+                os.write(self.fd, b"A" + ENTER)
+                self.expect(DELETE_FILES)
+                changed = archive if case == "archive" else receipt
+                changed.write_bytes(b"x" * changed.stat().st_size)
+                originals = {p: p.read_bytes() for p in (archive, receipt)}
+                os.write(self.fd, b"yes\r")
+                self.assertNotEqual(self.proc.wait(timeout=5), 0)
+                self.assertEqual(termios.tcgetattr(self.tty), self.initial_mode)
+                self.check_pair(source, True)
+                self.assertEqual(out.read_bytes(), source.read_bytes())
+                for path, expected in originals.items():
+                    self.assertEqual(path.read_bytes(), expected)
 
     def test_cleanup_subset_and_pair_byte_total(self):
         first = self.generate("keep", 1, "A")
