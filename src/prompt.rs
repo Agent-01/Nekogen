@@ -1,3 +1,4 @@
+use crate::cleanup::{MergedCopy, Original};
 use crate::discovery::prior_runs;
 use crate::export::{check_cancelled, merge_verified, write_json, write_zip, Dataset};
 use crate::menu::{self, confirm, Compression, Confirmation, FileAction, FileChoice, Questions};
@@ -75,7 +76,7 @@ pub fn offer_export(
     // from DataSink::finalize, without asking to generate it a second time.
     let json = serde_json::to_vec_pretty(meta).map_err(|e| e.to_string())?;
     let destination = exports.join(format!("{}.zip", meta.run_id));
-    compress(&inputs[0], Some(&json), &destination, &mut input, cancelled)
+    compress(&inputs[0], Some(&json), &destination, &mut input, cancelled).map(|_| ())
 }
 
 pub(crate) fn select_cli_inputs(
@@ -114,6 +115,7 @@ fn after_merge(
     input: &mut impl Questions,
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
+    let plain = Original::snapshot(&merged.path);
     let json = if confirm(Confirmation::WriteJson, input, cancelled)? {
         let path = companion(&merged.path, "meta.json");
         let bytes = merged_json(merged, inputs, shuffled, cancelled)?;
@@ -124,46 +126,57 @@ fn after_merge(
     } else {
         None
     };
-    compress(
-        merged,
-        json.as_deref(),
-        &companion(&merged.path, "zip"),
-        input,
-        cancelled,
-    )?;
-    offer_cleanup(merged, inputs, input, cancelled)
+    let zip = companion(&merged.path, "zip");
+    let receipt = compress(merged, json.as_deref(), &zip, input, cancelled)?;
+    let copy = plain
+        .zip(receipt)
+        .and_then(|(file, expected)| MergedCopy::new(merged, file, &zip, expected));
+    offer_cleanup(merged, inputs, copy.as_ref(), input, cancelled)
 }
 
 fn offer_cleanup(
     merged: &Dataset,
     inputs: &[Dataset],
+    copy: Option<&MergedCopy>,
     input: &mut impl Questions,
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
     let pairs = crate::cleanup::candidates(inputs, cancelled)?;
-    let Some(first) = pairs.first() else {
-        return Ok(());
+    // Retain differing directory names when two files share a basename.
+    let paths = pairs
+        .iter()
+        .map(|pair| pair.path())
+        .chain(copy.map(MergedCopy::path));
+    let common = paths
+        .clone()
+        .next()
+        .and_then(Path::parent)
+        .and_then(|parent| {
+            parent
+                .ancestors()
+                .find(|dir| paths.clone().all(|path| path.starts_with(dir)))
+        });
+    let display = |path: &Path| {
+        common
+            .and_then(|dir| path.strip_prefix(dir).ok())
+            .unwrap_or(path)
+            .display()
+            .to_string()
     };
-    // Retain the differing directory names when two inputs share a filename.
-    let common = first.path().parent().and_then(|parent| {
-        parent
-            .ancestors()
-            .find(|dir| pairs.iter().all(|pair| pair.path().starts_with(dir)))
-    });
-    let files: Vec<_> = pairs
+    let mut files: Vec<_> = pairs
         .iter()
         .map(|pair| {
-            let path = pair.path();
-            let name = common
-                .and_then(|dir| path.strip_prefix(dir).ok())
-                .unwrap_or(path);
+            let name = display(pair.path());
             if pair.is_zip() {
-                FileChoice::new(&format!("ZIP  {}", name.display()), pair.bytes())
+                FileChoice::new(&format!("ZIP  {name}"), pair.bytes())
             } else {
-                FileChoice::new(&name.to_string_lossy(), pair.bytes())
+                FileChoice::new(&name, pair.bytes())
             }
         })
         .collect();
+    if let Some(copy) = copy {
+        files.push(FileChoice::merged(&display(copy.path()), merged.bytes));
+    }
     let checked = menu::select_files(input, &files, FileAction::Cleanup, cancelled)?;
     if checked.is_empty() {
         return Ok(());
@@ -171,16 +184,20 @@ fn offer_cleanup(
 
     // Keep the same verified identities through display, confirmation and
     // removal. Never resolve a displayed name back to a filesystem path.
-    let selected: Vec<_> = checked.into_iter().map(|i| pairs[i]).collect();
+    let plain = copy.filter(|_| checked.contains(&pairs.len()));
+    let selected: Vec<_> = checked
+        .into_iter()
+        .filter_map(|i| pairs.get(i).copied())
+        .collect();
     check_cancelled(cancelled)?;
-    crate::cleanup::list(&selected);
-    let question = if selected.iter().any(|pair| pair.is_zip()) {
+    crate::cleanup::list(&selected, plain);
+    let question = if plain.is_some() || selected.iter().any(|pair| pair.is_zip()) {
         Confirmation::CleanupFiles
     } else {
         Confirmation::Cleanup
     };
     if confirm(question, input, cancelled)? {
-        crate::cleanup::remove_originals(merged, &selected, cancelled)?;
+        crate::cleanup::remove_selected(merged, &selected, plain, cancelled)?;
     }
     Ok(())
 }
@@ -191,7 +208,7 @@ fn compress(
     destination: &Path,
     input: &mut impl Questions,
     cancelled: &AtomicBool,
-) -> Result<(), String> {
+) -> Result<Option<crate::zip_checksum::Receipt>, String> {
     check_cancelled(cancelled)?;
     println!("Selected dataset: {}", data.path.display());
     let path = companion(&data.path, "meta.json");
@@ -199,18 +216,18 @@ fn compress(
         match menu::compression(input, cancelled)? {
             Compression::Both => Some((path.as_path(), bytes)),
             Compression::Data => None,
-            Compression::Skip => return Ok(()),
+            Compression::Skip => return Ok(None),
         }
     } else if confirm(Confirmation::Compress, input, cancelled)? {
         None
     } else {
-        return Ok(());
+        return Ok(None);
     };
 
     println!("Compressing {} ...", data.path.display());
-    write_zip(data, include, destination, cancelled)?;
+    let receipt = write_zip(data, include, destination, cancelled)?;
     println!("Saved {}", destination.display());
-    Ok(())
+    Ok(receipt)
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 #[derive(Clone, Debug)]
-struct Original {
+pub(crate) struct Original {
     path: PathBuf,
     initial: Metadata,
     id: (u64, u64),
@@ -30,7 +30,7 @@ fn file_id(path: &Path, _: &Metadata) -> Option<(u64, u64)> {
 }
 
 impl Original {
-    fn snapshot(path: &Path) -> Option<Self> {
+    pub(crate) fn snapshot(path: &Path) -> Option<Self> {
         let initial = path.symlink_metadata().ok()?;
         if !initial.is_file() {
             return None;
@@ -234,8 +234,94 @@ pub(crate) fn candidates<'a>(
     Ok(pairs)
 }
 
-pub(crate) fn list(pairs: &[Pair]) {
-    println!("Only these original files will be permanently deleted:");
+// The current output is never an original pair. Its ZIP and JSON stay in
+// place, and only a checksum published by this merge can enable the row.
+pub(crate) struct MergedCopy {
+    data: Original,
+    archive: Archive,
+    expected: crate::zip_checksum::Receipt,
+}
+
+impl MergedCopy {
+    pub(crate) fn new(
+        merged: &Dataset,
+        data: Original,
+        zip: &Path,
+        expected: crate::zip_checksum::Receipt,
+    ) -> Option<Self> {
+        let archive = Archive::snapshot(zip)?;
+        if !data.matches(&merged.path, false)
+            || crate::zip_checksum::read_record(merged, &archive.zip.path, &archive.receipt.path)
+                .ok()?
+                != expected
+        {
+            return None;
+        }
+        Some(Self {
+            data,
+            archive,
+            expected,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.data.path
+    }
+
+    fn check_archive(&self) -> Result<(), String> {
+        self.archive.zip.check(false)?;
+        self.archive.receipt.check(false)
+    }
+
+    // Compare with the writer's in-memory receipt as well as the adjacent
+    // file. Replacing both the ZIP and its record must not authorize removal.
+    fn verify(
+        &self,
+        merged: &Dataset,
+        buf: &mut [u8],
+        cancelled: &AtomicBool,
+    ) -> Result<(), String> {
+        self.data.check(false)?;
+        self.check_archive()?;
+        let actual = crate::zip_checksum::verify(
+            merged,
+            &self.archive.zip.path,
+            &self.archive.receipt.path,
+            buf,
+            cancelled,
+        )?;
+        if actual != self.expected {
+            return Err("The compressed merge no longer matches the ZIP just created".into());
+        }
+        self.check_archive()
+    }
+
+    fn remove(&self, cancelled: &AtomicBool) -> Result<(), String> {
+        check_cancelled(cancelled)?;
+        self.check_archive()?;
+        let mut staged = Staged::move_files(&self.data, None, &mut HashSet::new())?;
+        self.check_archive()?;
+        check_cancelled(cancelled)?;
+        staged.delete()?;
+        println!(
+            "Deleted the plain merged data. Kept ZIP {:?}.",
+            self.archive.zip.path
+        );
+        Ok(())
+    }
+}
+
+pub(crate) fn list(pairs: &[Pair], plain: Option<&MergedCopy>) {
+    if let Some(plain) = plain {
+        println!(
+            "Keeping the new ZIP {:?}, its checksum and any merged JSON.",
+            plain.archive.zip.path
+        );
+        println!("Only these files will be permanently deleted:");
+        println!("  MERGED DATA  {:?}", plain.path());
+    } else {
+        println!("Only these original files will be permanently deleted:");
+    }
     for pair in pairs {
         println!("  {:?} and {:?}", pair.file.path, pair.sidecar.path);
     }
@@ -269,14 +355,22 @@ struct Staged<'a> {
 
 impl<'a> Staged<'a> {
     fn stage(pair: &Pair<'a>, moved_ids: &mut HashSet<(u64, u64)>) -> Result<Self, String> {
-        let mut stage = Self {
-            dir: staging_dir(pair.path())?,
-            moved: Vec::new(),
-        };
-        if pair.sidecar.path.parent() != pair.path().parent() {
+        Self::move_files(pair.file, Some(pair.sidecar), moved_ids)
+    }
+
+    fn move_files(
+        file: &'a Original,
+        sidecar: Option<&'a Original>,
+        moved_ids: &mut HashSet<(u64, u64)>,
+    ) -> Result<Self, String> {
+        if sidecar.is_some_and(|s| s.path.parent() != file.path.parent()) {
             return Err("Cleanup files must be in the same folder".into());
         }
-        for original in [pair.sidecar, pair.file] {
+        let mut stage = Self {
+            dir: staging_dir(&file.path)?,
+            moved: Vec::new(),
+        };
+        for original in sidecar.into_iter().chain([file]) {
             // A rename updates ctime for every name of a hard-linked file.
             // Ignore that field only for identities we have already moved.
             original.check(!moved_ids.insert(original.id))?;
@@ -391,9 +485,10 @@ fn recovery_copy(
     }
 }
 
-pub(crate) fn remove_originals(
+pub(crate) fn remove_selected(
     merged: &Dataset,
     pairs: &[Pair],
+    plain: Option<&MergedCopy>,
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
     check_cancelled(cancelled)?;
@@ -402,6 +497,10 @@ pub(crate) fn remove_originals(
     file.try_lock_shared()
         .map_err(|e| format!("Cannot lock merged data for cleanup: {e}"))?;
     let mut buf = vec![0; STREAM_BYTES];
+    if let Some(copy) = plain {
+        println!("Verifying the new ZIP before removing plain merged data...");
+        copy.verify(merged, &mut buf, cancelled)?;
+    }
     let mut verified = HashSet::new();
     for pair in pairs {
         check_cancelled(cancelled)?;
@@ -439,12 +538,52 @@ pub(crate) fn remove_originals(
             Err("Merged file changed during cleanup".to_string())
         }
     };
+    if pairs.is_empty() {
+        // With no originals being removed, the plain file itself is the
+        // rollback copy. Avoid needing another merge-sized allocation on disk.
+        merged.stream_verified(&mut buf, cancelled, |_| Ok(()))?;
+    } else {
+        remove_pairs(merged, pairs, &file, &mut buf, cancelled, || {
+            check_output()?;
+            if let Some(copy) = plain {
+                copy.check_archive()?;
+            }
+            Ok(())
+        })?;
+        let zips = pairs.iter().filter(|pair| pair.is_zip()).count();
+        if zips < pairs.len() {
+            println!(
+                "Deleted {} original data and JSON pair(s).",
+                pairs.len() - zips
+            );
+        }
+        if zips > 0 {
+            println!("Deleted {zips} ZIP archive(s) and their checksum records.");
+        }
+    }
+    // The plain merge is always last. A failure or cancellation during
+    // original cleanup must leave it available.
+    if let Some(copy) = plain {
+        check_output()?;
+        copy.remove(cancelled)?;
+    }
+    Ok(())
+}
+
+fn remove_pairs(
+    merged: &Dataset,
+    pairs: &[Pair],
+    file: &fs::File,
+    buf: &mut [u8],
+    cancelled: &AtomicBool,
+    check_output: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
     let dir = staging_dir(&merged.path)?;
     let backup = dir.join("merged.data");
     let mut deleting = false;
     let result = (|| {
         check_output()?;
-        recovery_copy(merged, &file, &backup, &mut buf, cancelled)?;
+        recovery_copy(merged, file, &backup, buf, cancelled)?;
         check_output()?;
         let mut staged = Vec::new();
         let mut moved_ids = HashSet::new();
@@ -461,11 +600,13 @@ pub(crate) fn remove_originals(
         }
         check_output()
     })();
-    if deleting && check_output().is_err() {
-        return Err(format!(
-            "Merged file changed. Recovery file retained at '{}'",
-            backup.display()
-        ));
+    if deleting {
+        if let Err(error) = check_output() {
+            return Err(format!(
+                "{error}. Recovery file retained at '{}'",
+                backup.display()
+            ));
+        }
     }
     if let Err(e) = fs::remove_file(&backup) {
         if e.kind() != std::io::ErrorKind::NotFound {
@@ -477,18 +618,7 @@ pub(crate) fn remove_originals(
     }
     fs::remove_dir(&dir)
         .map_err(|e| format!("Check the cleanup directory '{}': {e}", dir.display()))?;
-    result?;
-    let zips = pairs.iter().filter(|pair| pair.is_zip()).count();
-    if zips < pairs.len() {
-        println!(
-            "Deleted {} original data and JSON pair(s).",
-            pairs.len() - zips
-        );
-    }
-    if zips > 0 {
-        println!("Deleted {zips} ZIP archive(s) and their checksum records.");
-    }
-    Ok(())
+    result
 }
 
 #[cfg(test)]

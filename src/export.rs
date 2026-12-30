@@ -255,7 +255,7 @@ pub(crate) fn write_zip(
     json: Option<(&Path, &[u8])>,
     destination: &Path,
     cancelled: &AtomicBool,
-) -> Result<(), String> {
+) -> Result<Option<crate::zip_checksum::Receipt>, String> {
     check_cancelled(cancelled)?;
     validate_input(input)?;
     let checksum = write_new(
@@ -305,8 +305,7 @@ pub(crate) fn write_zip(
             crate::zip_checksum::measure(writer.get_ref(), &mut buf, cancelled)
         },
     )?;
-    checksum.record(input, destination, json.map(|(_, bytes)| bytes), cancelled);
-    Ok(())
+    Ok(checksum.record(input, destination, json.map(|(_, bytes)| bytes), cancelled))
 }
 
 #[cfg(test)]

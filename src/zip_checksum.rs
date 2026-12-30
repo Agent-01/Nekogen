@@ -11,9 +11,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Receipt {
+pub(crate) struct Receipt {
     path_sha256: String,
     zip_sha256: String,
     zip_bytes: u64,
@@ -148,12 +148,16 @@ impl Finished {
         zip: &Path,
         json: Option<&[u8]>,
         cancelled: &AtomicBool,
-    ) {
+    ) -> Option<Receipt> {
         println!("ZIP SHA-256: {}", self.sha256);
         match self.save(data, zip, json, cancelled) {
-            Ok(path) => println!("ZIP checksum record: {}", path.display()),
+            Ok(receipt) => {
+                println!("ZIP checksum record: {}", receipt_path(zip).display());
+                Some(receipt)
+            }
             Err(e) => {
-                eprintln!("Warning: ZIP saved, but its checksum record could not be saved ({e}).")
+                eprintln!("Warning: ZIP saved, but its checksum record could not be saved ({e}).");
+                None
             }
         }
     }
@@ -164,7 +168,7 @@ impl Finished {
         zip: &Path,
         json: Option<&[u8]>,
         cancelled: &AtomicBool,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<Receipt, String> {
         check_cancelled(cancelled)?;
         let binding = key(&data.path, zip)?;
         let path = receipt_path(zip);
@@ -201,7 +205,7 @@ impl Finished {
         check_cancelled(cancelled)?;
         temp.persist_noclobber(&path)
             .map_err(|e| format!("Cannot save '{}': {e}", path.display()))?;
-        Ok(path)
+        Ok(receipt)
     }
 }
 
@@ -229,14 +233,7 @@ fn check_digest(
     Ok(())
 }
 
-pub(crate) fn verify(
-    data: &Dataset,
-    zip: &Path,
-    receipt: &Path,
-    buf: &mut [u8],
-    cancelled: &AtomicBool,
-) -> Result<(), String> {
-    check_cancelled(cancelled)?;
+pub(crate) fn read_record(data: &Dataset, zip: &Path, receipt: &Path) -> Result<Receipt, String> {
     if receipt_path(zip) != receipt {
         return Err("Unexpected ZIP checksum path".into());
     }
@@ -255,11 +252,23 @@ pub(crate) fn verify(
     {
         return Err("ZIP checksum record belongs to different data".into());
     }
-    if let Some(hash) = record.meta_sha256 {
+    Ok(record)
+}
+
+pub(crate) fn verify(
+    data: &Dataset,
+    zip: &Path,
+    receipt: &Path,
+    buf: &mut [u8],
+    cancelled: &AtomicBool,
+) -> Result<Receipt, String> {
+    check_cancelled(cancelled)?;
+    let record = read_record(data, zip, receipt)?;
+    if let Some(hash) = &record.meta_sha256 {
         check_digest(
             &crate::metadata::companion(&data.path, "meta.json"),
             None,
-            &hash,
+            hash,
             buf,
             cancelled,
         )?;
@@ -270,7 +279,8 @@ pub(crate) fn verify(
         &record.zip_sha256,
         buf,
         cancelled,
-    )
+    )?;
+    Ok(record)
 }
 
 #[cfg(test)]
@@ -362,7 +372,8 @@ mod tests {
         assert!(!receipt_path(&zip).exists());
         let file = File::open(&zip).unwrap();
         let done = measure(&file, &mut [0; 3], &cancel).unwrap();
-        let receipt = done.save(&data, &zip, None, &cancel).unwrap();
+        done.save(&data, &zip, None, &cancel).unwrap();
+        let receipt = receipt_path(&zip);
         fs::write(&receipt, b"keep").unwrap();
         assert!(done.save(&data, &zip, None, &cancel).is_err());
         assert_eq!(fs::read(receipt).unwrap(), b"keep");

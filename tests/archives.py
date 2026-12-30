@@ -19,6 +19,7 @@ import zipfile
 
 
 CLEANUP = b"Select original datasets to delete"
+MERGED_ONLY = b"Select files to delete"
 DELETE = b"Delete original data and JSON pairs? [y/N]"
 DELETE_FILES = b"Delete selected files? [y/N]"
 UP, DOWN, ENTER, ESC = b"\x1b[A", b"\x1b[B", b"\r", b"\x1b"
@@ -768,6 +769,125 @@ class Archives(unittest.TestCase):
                          hashlib.sha256(meta.read_bytes()).hexdigest() if include_json else None)
         return receipt
 
+    def test_merged_data_only_row_requires_space_and_fresh_consent(self):
+        # Raw input has no metadata, so the merged file is the only choice.
+        for i, (keys, reply) in enumerate(((ENTER, None), (b"A" + ENTER, None),
+                                           (b" \ryes\r", ENTER), (b" " + ENTER, b"y\r"))):
+            with self.subTest(keys=keys, reply=reply):
+                out = self.root / f"merged{i}.data"
+                self.start("merge", out.name, self.raw, watch_tty=True)
+                self.answer(b"Write merged JSON?", b"n")
+                self.answer(b"Compress now?", b"y")
+                self.expect(MERGED_ONLY)
+                self.expect(b"0 selected")
+                self.expect(b"MERGED DATA")
+                archive = out.with_suffix(".zip")
+                receipt = self.check_zip_receipt(archive, out, include_json=False)
+                kept = {p: p.read_bytes() for p in (archive, receipt, self.raw)}
+                os.write(self.fd, keys)
+                if reply is not None:
+                    self.press(DELETE_FILES, reply)
+                self.finish_menu()
+                self.assertEqual(out.exists(), reply != b"y\r")
+                self.assertFalse(out.with_suffix(".meta.json").exists())
+                for path, expected in kept.items():
+                    self.assertEqual(path.read_bytes(), expected)
+                with zipfile.ZipFile(archive) as z:
+                    self.assertEqual(z.read(out.name), self.raw.read_bytes())
+
+    def test_merged_data_quit_keeps_json_and_unchecked_sources(self):
+        earlier = self.generate("earlier", 1, "A")
+        current = self.quit_to_picker("current", interrupt=True)
+        out = current.parent / "exports" / f"{current.stem}_merged.data"
+        os.write(self.fd, b"A" + ENTER)
+        self.answer(b"Write merged JSON?", b"y")
+        self.answer(b"Compress now?", b"2")
+        self.expect(CLEANUP)
+        self.press(b"MERGED DATA", UP + b" ")
+        self.expect(f"1 selected · {out.stat().st_size} B to reclaim".encode())
+        self.check_metadata(out, [current, earlier], "Zoe & A")
+        meta = out.with_suffix(".meta.json")
+        archive = out.with_suffix(".zip")
+        receipt = self.check_zip_receipt(archive, out, include_json=False)
+        self.check_archive(archive, out)
+        kept = {p: p.read_bytes() for p in (archive, receipt, meta)}
+        os.write(self.fd, ENTER)
+        self.expect(DELETE_FILES)
+        listed = self.transcript.split(b"Only these files will be permanently deleted:")[-1]
+        self.assertIn(b"MERGED DATA", listed)
+        self.assertIn(os.fsencode(out.resolve()), listed)
+        for path in kept:
+            self.assertNotIn(os.fsencode(path.resolve()), listed)
+        os.write(self.fd, b"y" + ENTER)
+        self.finish_menu()
+        self.assertFalse(out.exists())
+        for path, expected in kept.items():
+            self.assertEqual(path.read_bytes(), expected)
+        for source in (current, earlier):
+            self.check_pair(source, True)
+
+    def test_merged_data_with_originals_keeps_bundled_files(self):
+        source = self.generate("source", 1, "A")
+        out = self.root / "merged.data"
+        self.start("merge", out, source, self.raw, watch_tty=True)
+        self.answer(b"Write merged JSON?", b"y")
+        self.answer(b"Compress now?", b"1")
+        self.expect(CLEANUP)
+        # Explicitly select the last row, then add all originals.
+        self.press(b"MERGED DATA", UP + b" A" + ENTER)
+        self.expect(DELETE_FILES)
+        meta = out.with_suffix(".meta.json")
+        archive = out.with_suffix(".zip")
+        receipt = self.check_zip_receipt(archive, out)
+        self.check_archive(archive, out, meta)
+        kept = {p: p.read_bytes() for p in (archive, receipt, meta, self.raw)}
+        os.write(self.fd, b"yes" + ENTER)
+        self.finish_menu()
+        self.assertFalse(out.exists())
+        self.check_pair(source, False)
+        for path, expected in kept.items():
+            self.assertEqual(path.read_bytes(), expected)
+
+    def test_merged_data_skip_compression_ignores_existing_zip(self):
+        # A new merge at the same path can reproduce the exact compressed data.
+        # Only a ZIP written by this invocation can enable merged-data cleanup.
+        out, archive, receipt = self.archived_source("previous")
+        kept = {p: p.read_bytes() for p in (out, out.with_suffix(".meta.json"), archive, receipt)}
+        self.start("merge", out, self.raw, watch_tty=True)
+        self.answer(b"Write merged JSON?", b"n")
+        self.answer(b"Compress now?", b"n")
+        self.finish_menu()
+        for path, expected in kept.items():
+            self.assertEqual(path.read_bytes(), expected)
+
+    def test_merged_data_changes_prevent_all_deletions(self):
+        source = self.generate("source", 1, "A")
+        for case in ("zip", "receipt", "merged", "replaced"):
+            with self.subTest(case=case):
+                out = self.root / f"{case}.data"
+                self.start("merge", out, source, watch_tty=True)
+                self.answer(b"Write merged JSON?", b"n")
+                self.answer(b"Compress now?", b"y")
+                self.press(CLEANUP, b"A" + UP + b" " + ENTER)
+                self.expect(DELETE_FILES)
+                archive = out.with_suffix(".zip")
+                receipt = self.check_zip_receipt(archive, out, include_json=False)
+                if case == "replaced":
+                    replacement = self.root / "replacement"
+                    replacement.write_bytes(out.read_bytes())
+                    os.replace(replacement, out)
+                else:
+                    path = {"zip": archive, "receipt": receipt, "merged": out}[case]
+                    path.write_bytes(b"x" * path.stat().st_size)
+                kept = {p: p.read_bytes() for p in
+                        (out, archive, receipt, source, source.with_suffix(".meta.json"))}
+                os.write(self.fd, b"y" + ENTER)
+                self.assertNotEqual(self.proc.wait(timeout=5), 0)
+                self.assertEqual(termios.tcgetattr(self.tty), self.initial_mode)
+                for path, expected in kept.items():
+                    self.assertEqual(path.read_bytes(), expected)
+                self.assertFalse(list(self.root.rglob(".nekogen-cleanup-*")))
+
     def archived_source(self, name, include_json=True):
         data = self.root / name / f"{name}.data"
         archive = data.with_suffix(".zip")
@@ -775,6 +895,7 @@ class Archives(unittest.TestCase):
         self.start("merge", data, self.raw, watch_tty=True)
         self.answer(b"Write merged JSON?", b"y")
         self.answer(b"Compress now?", b"1" if include_json else b"2")
+        self.press(MERGED_ONLY, ENTER)
         self.finish_menu()
         self.check_archive(archive, data, *([meta] if include_json else []))
         receipt = self.check_zip_receipt(archive, data, include_json)
@@ -871,6 +992,7 @@ class Archives(unittest.TestCase):
                 self.start("merge", data, self.raw, watch_tty=True)
                 self.answer(b"Write merged JSON?", b"n")
                 self.answer(b"Compress now?", b"y")
+                self.press(MERGED_ONLY, ENTER)
                 self.finish_menu()
                 receipt = self.check_zip_receipt(archive, data, include_json=False)
                 self.start_zip_cleanup(data)
@@ -894,6 +1016,7 @@ class Archives(unittest.TestCase):
                 self.start("merge", data, self.raw, watch_tty=True)
                 self.answer(b"Write merged JSON?", b"n")
                 self.answer(b"Compress now?", b"y")
+                self.press(MERGED_ONLY, ENTER)
                 self.finish_menu()
                 receipt = self.check_zip_receipt(archive, data, include_json=False)
                 bare.write_bytes(data.read_bytes())
@@ -1206,10 +1329,13 @@ class Archives(unittest.TestCase):
                 self.start("merge", out, self.raw)
                 self.answer(b"Write merged JSON?", json_reply)
                 self.answer(b"Compress now? [y/N]" if json_reply == b"n" else b"Compress now?", choice)
+                compressed = choice == b"2" or (json_reply == b"n" and choice == b"y")
+                if compressed:
+                    self.press(MERGED_ONLY, ENTER)
                 self.assertEqual(self.proc.wait(timeout=5), 0)
                 self.assertEqual(out.read_bytes(), self.raw.read_bytes())
                 self.assertEqual(out.with_suffix(".meta.json").exists(), json_reply == b"y")
-                if choice == b"2" or (json_reply == b"n" and choice == b"y"):
+                if compressed:
                     self.check_archive(out.with_suffix(".zip"), out)
                 else:
                     self.assertFalse(out.with_suffix(".zip").exists())
