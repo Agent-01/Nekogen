@@ -104,13 +104,26 @@ pub struct GameCommit {
     pub filters: GameFilterCounts,
 }
 
+pub enum CommitStatus {
+    Continue,
+    PositionLimit,
+}
+
 struct SinkInner {
     data_writer: Option<BufWriter<File>>,
     pgn_writer: Option<BufWriter<File>>,
     log_writer: BufWriter<File>,
     hasher: Sha256,
     data_bytes: u64,
+    max_positions: Option<u64>,
     stats: LiveStats,
+}
+
+impl SinkInner {
+    fn remaining_positions(&self) -> Option<u64> {
+        self.max_positions
+            .map(|limit| limit.saturating_sub(self.stats.total_positions))
+    }
 }
 
 pub struct DataSink {
@@ -208,6 +221,7 @@ impl DataSink {
                 log_writer: BufWriter::new(log_file),
                 hasher: Sha256::new(),
                 data_bytes: 0,
+                max_positions: cfg.general.max_positions.filter(|&n| n > 0),
                 stats: LiveStats::default(),
             }),
         })
@@ -223,10 +237,21 @@ impl DataSink {
         }
     }
 
-    pub fn commit_game(&self, commit: GameCommit) -> Result<(u64, u64), String> {
+    pub fn commit_game(&self, mut commit: GameCommit) -> Result<CommitStatus, String> {
         let mut g = self.inner.lock().map_err(|_| "DataSink mutex poisoned")?;
 
+        // A worker may already be waiting on this lock when another fills
+        // the cap. Keep the last game's full PGN and result, then ignore peers.
+        let remaining = g.remaining_positions();
         let writer = g.data_writer.as_mut().ok_or("Run already finalized")?;
+        if let Some(left) = remaining {
+            if left == 0 {
+                return Ok(CommitStatus::PositionLimit);
+            }
+            commit
+                .records
+                .truncate(usize::try_from(left).unwrap_or(usize::MAX));
+        }
         if !commit.records.is_empty() {
             let raw_bytes: &[u8] = unsafe {
                 std::slice::from_raw_parts(
@@ -273,18 +298,26 @@ impl DataSink {
             ms.draws += 1;
         }
 
-        Ok((g.stats.total_games, g.stats.total_positions))
+        Ok(if g.remaining_positions() == Some(0) {
+            CommitStatus::PositionLimit
+        } else {
+            CommitStatus::Continue
+        })
     }
 
     pub fn record_crash(&self) {
         if let Ok(mut g) = self.inner.lock() {
-            g.stats.crashed_games += 1;
+            if g.remaining_positions() != Some(0) {
+                g.stats.crashed_games += 1;
+            }
         }
     }
 
     pub fn record_unbalanced(&self) {
         if let Ok(mut g) = self.inner.lock() {
-            g.stats.discarded_unbalanced += 1;
+            if g.remaining_positions() != Some(0) {
+                g.stats.discarded_unbalanced += 1;
+            }
         }
     }
 
@@ -422,6 +455,47 @@ impl DataSink {
 mod tests {
     use super::*;
     use crate::config::PRESET_NEKOCHESS;
+
+    #[test]
+    fn late_worker_cannot_change_a_capped_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg: Config = toml::from_str(PRESET_NEKOCHESS).unwrap();
+        cfg.output.data_dir = dir.path().to_string_lossy().into_owned();
+        cfg.output.log_dir = cfg.output.data_dir.clone();
+        cfg.output.write_pgn = true;
+        cfg.general.max_positions = Some(1);
+        let sink = DataSink::new(&cfg).unwrap();
+        // A second worker can already have completed its game before the
+        // first worker signals the stop, even if it has no eligible records.
+        for (name, count) in [("first", 2), ("late", 1), ("filtered", 0)] {
+            sink.commit_game(GameCommit {
+                matchup_key: name.into(),
+                result_white: 1.0,
+                records: vec![ChessBoard::default(); count],
+                pgn: Some(name.into()),
+                filters: GameFilterCounts {
+                    min_ply: 1,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        }
+        sink.record_crash();
+        sink.record_unbalanced();
+        let meta = sink.finalize(&cfg, 3, "max_positions").unwrap();
+        assert_eq!(meta.total_positions, 1);
+        assert_eq!(meta.total_games, 1);
+        assert_eq!(meta.white_wins, 1);
+        assert_eq!(meta.filtered_min_ply, 1);
+        assert_eq!(meta.crashed_games, 0);
+        assert_eq!(meta.discarded_unbalanced, 0);
+        assert_eq!(meta.matchups.len(), 1);
+        assert_eq!(meta.matchups["first"].positions, 1);
+        assert_eq!(
+            fs::read_to_string(sink.pgn_path.unwrap()).unwrap(),
+            "first\n\n"
+        );
+    }
 
     #[test]
     fn same_second_runs_keep_independent_files_and_metadata() {

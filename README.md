@@ -11,6 +11,7 @@ Built in Rust under the **MIT license**. Prebuilt binaries target **Windows (x86
 - **Custom thread count:** `--threads N` (or `0` to auto-use logical CPUs minus 1).
 - **Flexible run length:** `--duration infinite` (default), `45s`, `30m`, `2h`, `1h30m`, `--max-games`, or `--max-positions`.
   - `--max-games N` limits game starts across all workers. They finish games already in progress when the last slot is taken. Discarded openings and engine failures consume slots. Zero means unlimited. Other stop conditions can still interrupt a game.
+  - `--max-positions N` caps the number of saved positions across all workers. If the last completed game exceeds the remaining allowance, Nekogen saves its first eligible positions up to the limit and keeps its full result and PGN. Zero means unlimited.
 - **Stop gracefully anytime:**
   - Press **`Ctrl+C` once** to stop the engines and save completed games and their metadata. An unfinished game is discarded.
   - Type **`q` + Enter** (or `stop` / `quit`) in the terminal.

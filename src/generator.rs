@@ -5,7 +5,7 @@ use crate::config::{
 use crate::openings::OpeningSource;
 use crate::shutdown::RunControl;
 use crate::uci::UciEngine;
-use crate::writer::{DataSink, GameCommit, GameFilterCounts, RunMetadata};
+use crate::writer::{CommitStatus, DataSink, GameCommit, GameFilterCounts, RunMetadata};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -56,7 +56,6 @@ pub fn run_generation(cfg: Config, interactive: bool) -> Result<RunMetadata, Str
     let threads = cfg.resolve_threads();
     let max_duration = parse_duration_str(&cfg.general.duration)?;
     let max_games = cfg.general.max_games.filter(|&n| n > 0);
-    let max_positions = cfg.general.max_positions.filter(|&n| n > 0);
     let openings = Arc::new(OpeningSource::new(
         cfg.game.variant,
         cfg.game.book_path.as_deref(),
@@ -182,11 +181,10 @@ pub fn run_generation(cfg: Config, interactive: bool) -> Result<RunMetadata, Str
                     &sink_w,
                 ) {
                     Ok(Some(commit)) => match sink_w.commit_game(commit) {
-                        Ok((_, positions)) => {
-                            if max_positions.is_some_and(|limit| positions >= limit) {
-                                worker.stop("max_positions");
-                                break;
-                            }
+                        Ok(CommitStatus::Continue) => {}
+                        Ok(CommitStatus::PositionLimit) => {
+                            worker.stop("max_positions");
+                            break;
                         }
                         Err(error) => {
                             worker.stop("write_error");
