@@ -1,7 +1,16 @@
 mod chess;
+mod cleanup;
 mod config;
+mod export;
+#[cfg(unix)]
+mod fifo;
 mod generator;
+mod metadata;
 mod openings;
+mod prompt;
+mod publication;
+mod shutdown;
+mod space;
 mod tools;
 mod uci;
 mod writer;
@@ -10,6 +19,7 @@ use clap::{Parser, Subcommand};
 use config::{preset_config_toml, Config, EngineConfig, LabelMode, MatchupConfig, Variant};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -64,7 +74,7 @@ enum Commands {
         #[arg(short, long)]
         duration: Option<String>,
 
-        /// Maximum completed games
+        /// Maximum game attempts, including discards and engine failures (0 = unlimited)
         #[arg(long)]
         max_games: Option<u64>,
 
@@ -103,6 +113,10 @@ enum Commands {
         /// Optional stop file path (creating this file triggers graceful stop)
         #[arg(long)]
         stop_file: Option<String>,
+
+        /// Skip the merge, compression and cleanup menu on interactive quit
+        #[arg(long)]
+        no_prompt: bool,
     },
 
     /// Write a starter TOML config file
@@ -138,13 +152,17 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         seed: u64,
 
-        /// Maximum RAM budget in MB for external shuffling (default: 512)
-        #[arg(long, default_value_t = 512)]
+        /// Record buffer budget in MiB for --shuffle. Plain merges stream with a fixed buffer.
+        #[arg(long, default_value_t = 16)]
         mem_mb: usize,
 
         /// Optional directory for temporary shuffle buckets (defaults next to output)
         #[arg(long)]
         temp_dir: Option<PathBuf>,
+
+        /// Skip the JSON, ZIP and cleanup questions in interactive terminals
+        #[arg(long)]
+        no_prompt: bool,
     },
 
     /// Run Standard + Chess960/DFRC perft and bulletformat self-tests
@@ -174,6 +192,7 @@ fn main() {
             run_name,
             pgn,
             stop_file,
+            no_prompt,
         } => {
             let mut cfg = if let Some(path) = config {
                 match Config::load(&path) {
@@ -278,7 +297,8 @@ fn main() {
                     }
                 }
             }
-            generator::run_generation(cfg).map(|_| ())
+            let interactive = !no_prompt && io::stdin().is_terminal() && io::stdout().is_terminal();
+            generator::run_generation(cfg, interactive).map(|_| ())
         }
 
         Commands::Init { preset, output } => preset_config_toml(&preset).and_then(|toml_text| {
@@ -297,13 +317,34 @@ fn main() {
             seed,
             mem_mb,
             temp_dir,
-        } => tools::merge_data(&output, &inputs, shuffle, seed, mem_mb, temp_dir.as_deref()),
+            no_prompt,
+        } => shutdown::install_merge_handler().and_then(|()| {
+            let interactive = !no_prompt && io::stdin().is_terminal() && io::stdout().is_terminal();
+            let (merged, sources) = tools::merge_data(
+                &output,
+                &inputs,
+                shuffle,
+                seed,
+                mem_mb,
+                temp_dir.as_deref(),
+                interactive,
+            )?;
+            if interactive && output.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                prompt::offer_cli_export(&merged, &sources, shuffle)?;
+            }
+            Ok(())
+        }),
 
         Commands::Perft => tools::run_perft_selftest(),
     };
 
     if let Err(e) = res {
         eprintln!("Error: {e}");
-        std::process::exit(1);
+        let code = if shutdown::check_cancelled().is_err() {
+            130
+        } else {
+            1
+        };
+        std::process::exit(code);
     }
 }

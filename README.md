@@ -10,8 +10,9 @@ Built in Rust under the **MIT license**. Prebuilt binaries target **Windows (x86
 
 - **Custom thread count:** `--threads N` (or `0` to auto-use logical CPUs minus 1).
 - **Flexible run length:** `--duration infinite` (default), `45s`, `30m`, `2h`, `1h30m`, `--max-games`, or `--max-positions`.
+  - `--max-games N` limits game starts across all workers. They finish games already in progress when the last slot is taken. Discarded openings and engine failures consume slots. Zero means unlimited. Other stop conditions can still interrupt a game.
 - **Stop gracefully anytime:**
-  - Press **`Ctrl+C`** once to finish the current move/game safely and flush `.data` + `.meta.json` (press twice to force quit).
+  - Press **`Ctrl+C` once** to stop the engines and save completed games and their metadata. An unfinished game is discarded.
   - Type **`q` + Enter** (or `stop` / `quit`) in the terminal.
   - Type **`s` + Enter** anytime to print live stats.
   - Create a stop file (`--stop-file STOP`) for unattended scripts.
@@ -40,6 +41,35 @@ Built in Rust under the **MIT license**. Prebuilt binaries target **Windows (x86
 ```
 
 Press `Ctrl+C` or type `q` + Enter at any time to stop cleanly. Share the generated `.data` and `.meta.json` files from `output/` (and optionally `logs/`).
+
+#### Merge, metadata and ZIP on quit
+
+After a manual stop in a terminal, Nekogen saves the current run and its metadata. Concurrent runs with the same name get distinct filenames. Pressing Enter skips the current choice.
+
+1. **Merge this run with all completed datasets listed above?** This appears only when the same output directory contains another distinct, complete run. Nekogen checks each matching `.data` and `.meta.json` pair for a matching name, record count, byte length and SHA-256 checksum. Checking large files can take a while. Yes writes `exports/<run_id>_merged.data` before asking the next question.
+2. **Write merged JSON?** This only appears after a successful merge. Yes writes `<run_id>_merged.meta.json` beside the merged data.
+3. **Compress now?** With JSON available, choose **1** for one ZIP containing the data and JSON, **2** for a ZIP containing only the data, or anything else to skip compression. If you declined merged JSON, the question becomes **Compress now? [y/N]**. Yes makes a data-only ZIP. If you skipped the merge, the original run already has JSON, so the numbered choices apply to that run.
+4. **Delete original data and JSON pairs? [y/N]** After a successful merge and any requested exports, Nekogen lists the eligible input pairs, including the current run. Only an explicit yes deletes them. Enter keeps them. If you decline merged JSON and approve deletion, the original metadata will be lost.
+
+A merged archive is named `exports/<run_id>_merged.zip`. A single-run archive is named `exports/<run_id>.zip`. Extract the ZIP before training or running `inspect`. Nekogen uses standard DEFLATE and switches to ZIP64 for large files. Your extractor must support ZIP64 for those files. Older `.data.gz` archives remain usable with a gzip extractor.
+
+The merge places the current run first, followed by earlier files in filename order. It skips identical whole files and keeps repeated positions in distinct files. Keep incompatible runs in separate output directories. Previous exports are excluded from automatic scans. The plain merged file stays in the export directory even after compression.
+
+The merged JSON includes source filenames, sizes, hashes and contributors, the final SHA-256, position count, shuffle status and merge time. Names are trimmed, deduplicated in first-seen order and joined with ` & `. For example, ` Alice `, `Bob` and `Alice` become `Alice & Bob`. Names are case-sensitive. Game and win/draw/loss counts are summed only when every source has matching metadata with consistent totals. Otherwise the game counts are `null`. The merged JSON describes the dataset and is excluded from automatic selection as a new game run.
+
+If you choose JSON, Nekogen streams the merged file once to verify its checksum before saving the metadata. It also rechecks data while copying into a ZIP. If the selected file or bundled JSON changes, the archive is abandoned. Existing JSON and ZIP exports are never overwritten.
+
+Before merging, Nekogen checks free space for the full uncompressed result. If the check fails, the command exits with an error and keeps the saved run and earlier files. External shuffles also check space for temporary buckets, adding both requirements when the directories share a volume. This check reserves no space. Leave extra room for filesystem overhead, other writers and any optional ZIP.
+
+Cleanup applies only to the listed, verified `.data` and `.meta.json` pairs. It skips unmatched files, symlinks and any runs excluded from the merge. Logs and PGNs stay in place. After confirmation, Nekogen rechecks the sources and merged data before removing originals. It takes a temporary copy-on-write snapshot of the merged result when supported, including on APFS. On other filesystems it checks for one additional merged file’s worth of space and streams a temporary recovery copy. If this fails, the originals stay in place. If another process changes the merged file during deletion, Nekogen reports the recovery file’s location.
+
+**Ctrl+C during shutdown**
+
+Press Ctrl+C a second time while generation is still stopping to force quit. This can leave a run incomplete. Once the run is saved and the optional export starts, the first Ctrl+C cancels the scan, question, merge or compression and removes unfinished output. A second Ctrl+C during cancellation forces exit and can leave temporary files. During deletion, cancellation stops between pairs. Already deleted pairs stay deleted. If cleanup is interrupted by a forced exit, check for hidden `.nekogen-cleanup-*` recovery directories beside the inputs and result. Typing `q` never counts as a Ctrl+C press.
+
+On Linux and macOS, each engine runs in a separate process group. If you use a launcher, keep its engine in that group so Nekogen can stop both when the engine ignores the normal UCI shutdown commands.
+
+Use `nekogen run --config nekogen.toml --no-prompt` to skip the questions and the scan. Empty runs, automatic limits, stop files and redirected input or output skip them automatically.
 
 ### 2. Multi-engine sparring via TOML config
 
@@ -71,15 +101,33 @@ See [examples/nekochess_selfplay.toml](examples/nekochess_selfplay.toml) and [ex
 # Verify 32-byte alignment, SHA-256, W/D/L, score stats, and average piece count
 nekogen inspect output/nekochess_selfplay_20261225_120000.data
 
-# Merge multiple contributor files and shuffle into one training file
-# Uses a bounded-RAM external bucket shuffle automatically when inputs exceed --mem-mb
-nekogen merge merged_shuffled.data output/*.data --shuffle --mem-mb 512
-# Optionally place temporary shuffle buckets on a fast SSD/scratch drive:
-# nekogen merge merged_shuffled.data output/*.data --shuffle --mem-mb 512 --temp-dir /fast/tmp
+# Concatenate inputs in the order provided
+nekogen merge merged.data output/*.data
+
+# Shuffle all positions, with a 16 MiB record buffer budget by default
+nekogen merge merged_shuffled.data output/*.data --shuffle
+# Optionally choose another budget and a fast disk for temporary files
+# nekogen merge merged_shuffled.data output/*.data --shuffle --mem-mb 64 --temp-dir /fast/tmp
 
 # Verify built-in Standard + Chess960/DFRC move generator and bulletformat layout
 nekogen perft
 ```
+
+In an interactive terminal, `nekogen merge` offers the same JSON, ZIP and cleanup choices after saving a regular output file. For `merged.data`, these produce `merged.meta.json` and `merged.zip` in the same directory. Only source metadata matching the actual bytes contributes to the summary. Repeated inputs count each time. Cleanup lists each eligible pair once and can include files from other directories. Use `--no-prompt` for an unattended merge. Redirected input or output, devices, pipes and symlink destinations skip the menu.
+
+**Plain merge** and the merge on quit copy up to 32,768 positions (1 MiB) at a time. A `.data` file contains consecutive 32-byte positions without game boundaries. The CLI includes every input you pass, including repeats. Keep merged files outside the input glob.
+
+For regular files, `merge` writes a temporary result alongside the destination and replaces it only after success. It rejects output aliases of any input and checks for input size changes. Use completed files, especially when merging from a directory with active generators. Press Ctrl+C once to cancel and clean up, or again while cleanup is in progress to force exit. A cancelled standalone merge returns status 130. Bytes already sent to a pipe cannot be recalled.
+
+New data, metadata and merged files follow your Unix umask. For example, a umask of `027` creates files with mode `0640`. For an existing output, Nekogen requires write permission, takes an exclusive lock and checks for changes before publication. On Unix it preserves the owner, group and ordinary permission bits or fails safely. Use a fresh output name for files with custom ACLs, extended attributes or special permission bits.
+
+On Linux and macOS, replacing an existing destination requires a filesystem that supports atomic file exchange. If the filesystem lacks this feature, use a new output name. Keep other writers away from the destination while merging, especially on systems without atomic exchange.
+
+**Full shuffle** uses Fisher–Yates in memory when the inputs fit. Otherwise Nekogen streams positions into randomly selected temporary files called buckets. It then shuffles each bucket and appends it to the result, splitting any oversized buckets again.
+
+Think of sorting by random numbers between 0 and 1. Choosing a bucket assigns each position to an interval. Fisher–Yates randomizes the order inside that interval. Even the last position read can come out first, so the first pass must finish before shuffled output starts.
+
+Allow roughly one extra dataset's worth of free disk space for temporary files, plus room for the result and any further splits. Smaller budgets can increase disk I/O. `--mem-mb` controls record buffers, with some additional memory for the program. To reproduce a shuffle, keep the same input order, nonzero `--seed` and `--mem-mb`. Use `--mem-mb 512` to match the earlier default.
 
 ---
 
@@ -102,7 +150,7 @@ Available modes: `"mover"`, `"white"`, `"black"`, `{ primary = "EngineName" }`.
 
 ## Building From Source
 
-Requires Rust 1.75+ (no C compiler or external chess library needed):
+Build with the current stable Rust toolchain.
 
 ```bash
 git clone https://github.com/nightlight-hk/Nekogen.git
@@ -110,6 +158,8 @@ cd Nekogen
 cargo test --release
 cargo build --release
 ```
+
+On macOS or Linux, run `python3 tests/terminal.py target/release/nekogen` to test the quit menu, graceful and forced shutdown, and named pipes with a mock engine. Run `python3 tests/archives.py target/release/nekogen` for the interactive export and cleanup tests and `python3 tests/space.py target/release/nekogen` for the disk space checks.
 
 Binary output: `target/release/nekogen` (`target\release\nekogen.exe` on Windows).
 

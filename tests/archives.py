@@ -1,0 +1,454 @@
+"""Unix interactive tests. Run python3 tests/archives.py target/release/nekogen."""
+
+from contextlib import contextmanager
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import unittest
+import zipfile
+
+
+DELETE = b"Delete original data and JSON pairs? [y/N]"
+
+
+class Archives(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.raw = self.root / "raw.data"
+        self.raw.write_bytes(bytes(range(32)))
+
+    def start(self, *args, pause_output=False):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        if pause_output:
+            self.slave = os.dup(slave)
+            termios.tcflow(slave, termios.TCOOFF)
+        try:
+            self.proc = subprocess.Popen([binary, *args], cwd=self.root,
+                                         stdin=slave, stdout=slave, stderr=slave)
+        finally:
+            os.close(slave)
+        self.addCleanup(self.proc.wait, timeout=5)
+        self.addCleanup(self.proc.kill)
+        self.fd = master
+        self.transcript = bytearray()
+
+    def expect(self, text):
+        deadline = time.monotonic() + 8
+        while text not in self.transcript:
+            if not select.select([self.fd], [], [], max(0, deadline - time.monotonic()))[0]:
+                self.fail(f"Timed out waiting for {text!r}: {self.transcript!r}")
+            try:
+                block = os.read(self.fd, 8192)
+            except OSError as exc:
+                if exc.errno != errno.EIO:
+                    raise
+                block = b""
+            if not block:
+                self.fail(f"Exited before {text!r}: {self.transcript!r}")
+            self.transcript.extend(block)
+
+    def answer(self, text, reply):
+        self.expect(text)
+        os.write(self.fd, reply + b"\n")
+
+    def run_args(self, name, score, contributor):
+        mock = Path(__file__).resolve().with_name("terminal.py")
+        (self.root / "test.toml").write_text(f"""
+            [game]
+            variant = "standard"
+            random_plies = 0
+            [filter]
+            min_ply = 0
+            [adjudication]
+            max_plies = 1
+            [[engines]]
+            name = "Mock"
+            path = {json.dumps(sys.executable)}
+            args = {json.dumps([str(mock), "--mock", name, str(score)])}
+        """)
+        return ["run", "--config", "test.toml", "--threads", "1",
+                "--run-name", name, "--contributor", contributor]
+
+    def generate(self, name, score, contributor):
+        args = self.run_args(name, score, contributor)
+        subprocess.run([binary, *args, "--max-games", "1"], cwd=self.root,
+                       stdin=subprocess.DEVNULL, capture_output=True, timeout=8, check=True)
+        (data,) = (self.root / "output").glob(f"{name}_*.data")
+        return data
+
+    def check_archive(self, archive, *files):
+        with zipfile.ZipFile(archive) as z:
+            self.assertCountEqual(z.namelist(), [f.name for f in files])
+            for f in files:
+                self.assertEqual(z.read(f.name), f.read_bytes())
+
+    def check_pair(self, data, exists):
+        for path in [data, data.with_suffix(".meta.json")]:
+            self.assertEqual(path.exists(), exists, path)
+
+    def approve_cleanup(self):
+        self.answer(b"Write merged JSON?", b"n")
+        self.answer(b"Compress now? [y/N]", b"n")
+        self.answer(DELETE, b"yes")
+
+    def check_metadata(self, data, sources, contributor):
+        raw = data.read_bytes()
+        self.assertEqual(raw, b"".join(f.read_bytes() for f in sources))
+        meta = json.loads(data.with_suffix(".meta.json").read_text())
+        self.assertEqual(meta["contributor"], contributor)
+        self.assertEqual(meta["sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(meta["data_bytes"], len(raw))
+        self.assertEqual(meta["total_positions"], len(raw) // 32)
+        self.assertEqual(len(meta["sources"]), len(sources))
+        runs = [json.loads(f.with_suffix(".meta.json").read_text()) for f in sources]
+        for key in ("total_games", "white_wins", "draws", "black_wins"):
+            self.assertEqual(meta[key], sum(run[key] for run in runs))
+
+    def test_cli_merged_json_before_zip(self):
+        files = [self.generate("z", 1, "  Zoe "), self.generate("a", 2, " Ari  "),
+                 self.generate("b", 3, " Zoe")]
+        out = self.root / "combined data.data"
+        self.start("merge", out, *files)
+        self.answer(b"Write merged JSON?", b"y")
+        self.expect(b"Compress now?")
+        self.check_metadata(out, files, "Zoe & Ari")
+        os.write(self.fd, b"1\n")
+        self.expect(DELETE)
+        self.check_archive(out.with_suffix(".zip"), out, out.with_suffix(".meta.json"))
+        os.write(self.fd, b"\n")  # Deleting originals always requires explicit consent.
+        self.assertEqual(self.proc.wait(timeout=5), 0)
+        for source in files:
+            self.check_pair(source, True)
+
+    def test_shuffle_provenance_and_remerging_contributors(self):
+        first = self.generate("first", 1, " Aria ")
+        second = self.generate("second", 2, "Bo & Aria")
+        source = first
+        for budget in ("1", "16"):
+            # The same inputs exercise both external and in-memory shuffle.
+            with source.open("rb") as file:
+                many = file.read() * 40000
+            large = self.root / f"large{budget}.data"
+            large.write_bytes(many)
+            info = json.loads(source.with_suffix(".meta.json").read_text())
+            info.update(data_file=large.name, run_id=large.stem, total_positions=len(many) // 32,
+                        data_bytes=len(many), sha256=hashlib.sha256(many).hexdigest())
+            large.with_suffix(".meta.json").write_text(json.dumps(info))
+            out = self.root / f"mixed{budget}.data"
+            self.start("merge", out, large, second, "--shuffle", "--seed", "9", "--mem-mb", budget)
+            self.answer(b"Write merged JSON?", b"yes")
+            self.answer(b"Compress now?", b"")
+            self.answer(DELETE, b"n")
+            self.assertEqual(self.proc.wait(timeout=5), 0)
+            meta = json.loads(out.with_suffix(".meta.json").read_text())
+            self.assertEqual(meta["contributor"], "Aria & Bo")
+            self.assertEqual(meta["sha256"], hashlib.sha256(out.read_bytes()).hexdigest())
+            self.assertEqual([s["sha256"] for s in meta["sources"]],
+                             [info["sha256"], hashlib.sha256(second.read_bytes()).hexdigest()])
+            self.assertTrue(meta["shuffled"])
+            self.assertEqual(meta["total_games"], 2)
+        merged = self.root / "next.data"
+        self.start("merge", merged, out, first)
+        self.answer(b"Write merged JSON?", b"y")
+        self.answer(b"Compress now?", b"n")
+        self.answer(DELETE, b"n")
+        self.assertEqual(self.proc.wait(timeout=5), 0)
+        self.check_metadata(merged, [out, first], "Aria & Bo")
+
+    def test_delete_only_consumed_verified_pairs(self):
+        source = self.generate("source", 1, "A")
+        stale = self.generate("stale", 2, "B")
+        stale.write_bytes(b"x" * 32)  # Correct length, wrong checksum.
+        stale_meta = stale.with_suffix(".meta.json")
+        untouched = {p: p.read_bytes() for p in (self.raw, stale, stale_meta)}
+        out = self.root / "mixed.data"
+        inputs = [source, self.raw, source, stale]
+        expected = b"".join(p.read_bytes() for p in inputs)
+        self.start("merge", out, *inputs)
+        self.approve_cleanup()
+        self.assertEqual(self.proc.wait(timeout=5), 0)
+        self.check_pair(source, False)
+        self.assertEqual(out.read_bytes(), expected)
+        for path, original in untouched.items():
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_noninteractive_and_interrupted_cleanup_keep_sources(self):
+        source = self.generate("source", 1, "A")
+        out = self.root / "out.data"
+        # Piped answers cannot authorize removal, even for an eligible pair.
+        cmd = [binary, "merge", out, source, self.raw]
+        result = subprocess.run(cmd, input=b"n\nn\ny\n", capture_output=True,
+                                timeout=5, check=True)
+        self.assertNotIn(DELETE, result.stdout + result.stderr)
+        self.check_pair(source, True)
+        self.start(*cmd[1:], "--no-prompt")
+        self.assertEqual(self.proc.wait(timeout=5), 0)
+        self.check_pair(source, True)
+        self.start(*cmd[1:])
+        self.answer(b"Write merged JSON?", b"y")
+        self.answer(b"Compress now?", b"1")
+        self.expect(DELETE)
+        self.proc.send_signal(signal.SIGINT)
+        self.assertIn(self.proc.wait(timeout=5), (0, 130))
+        self.check_pair(source, True)
+        self.check_archive(out.with_suffix(".zip"), out, out.with_suffix(".meta.json"))
+
+    @contextmanager
+    def paused_after_publication(self, out, *inputs):
+        # Block the merge announcement before the optional export questions.
+        self.start("merge", out, *inputs, pause_output=True)
+        try:
+            deadline = time.monotonic() + 5
+            while not out.exists():
+                self.assertTrue(self.proc.poll() is None and time.monotonic() < deadline)
+                time.sleep(.01)
+            yield
+        finally:
+            termios.tcflow(self.slave, termios.TCOON)
+            os.close(self.slave)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Uses Linux PTY output flow control")
+    def test_changed_output_before_json_prompt(self):
+        out = self.root / "out.data"
+        other = self.root / "other.data"
+        other.write_bytes(b"z" * 32)
+        with self.paused_after_publication(out, self.raw):
+            subprocess.run([binary, "merge", out, other, "--no-prompt"], check=True,
+                           capture_output=True, timeout=5)
+        os.write(self.fd, b"y\nn\n")
+        self.assertNotEqual(self.proc.wait(timeout=5), 0)
+        self.assertEqual(out.read_bytes(), other.read_bytes())
+        self.assertFalse(out.with_suffix(".meta.json").exists())
+        self.assertFalse(list(self.root.glob(".tmp*")))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Uses Linux PTY output flow control")
+    def test_replaced_pair_before_json_prompt_is_excluded(self):
+        first = self.generate("first", 1, "A")
+        second = self.generate("second", 2, "B")
+        original = first.read_bytes()
+        expected = original + second.read_bytes()
+        meta = first.with_suffix(".meta.json")
+        updated = json.loads(meta.read_text())
+        updated["contributor"] = "New contributor"
+        out = self.root / "out.data"
+        with self.paused_after_publication(out, first, second):
+            # A different pair can have the same run ID and data checksum.
+            peer = self.root / "replacement"
+            peer.write_bytes(original)
+            os.replace(peer, first)
+            peer.write_text(json.dumps(updated))
+            os.replace(peer, meta)
+        self.approve_cleanup()
+        self.assertEqual(self.proc.wait(timeout=5), 0)
+        self.check_pair(first, True)
+        self.assertEqual(first.read_bytes(), original)
+        self.assertEqual(json.loads(meta.read_text()), updated)
+        self.check_pair(second, False)
+        self.assertEqual(out.read_bytes(), expected)
+
+    def test_cleanup_of_two_hard_linked_inputs(self):
+        first = self.generate("first", 1, "A")
+        second = self.root / "second.data"
+        os.link(first, second)
+        info = json.loads(first.with_suffix(".meta.json").read_text())
+        info.update(run_id=second.stem, data_file=second.name)
+        second.with_suffix(".meta.json").write_text(json.dumps(info))
+        expected = first.read_bytes() * 2
+        out = self.root / "out.data"
+        self.start("merge", out, first, second)
+        self.approve_cleanup()
+        self.assertEqual(self.proc.wait(timeout=5), 0)
+        self.check_pair(first, False)
+        self.check_pair(second, False)
+        self.assertEqual(out.read_bytes(), expected)
+
+    def many_pairs(self, folder):
+        seed = self.generate("seed", 1, "A")
+        info = json.loads(seed.with_suffix(".meta.json").read_text())
+        paths = [folder / f"source{i}.data" for i in range(256)]
+        for i, path in enumerate(paths):
+            record = i.to_bytes(32, "little")
+            path.write_bytes(record)
+            info.update(run_id=path.stem, data_file=path.name,
+                        sha256=hashlib.sha256(record).hexdigest())
+            path.with_suffix(".meta.json").write_text(json.dumps(info))
+        return paths
+
+    def truncate_during_cleanup(self, current, out, interrupt=False):
+        expected = out.read_bytes()
+        with current.open("rb") as first:
+            self.approve_cleanup()
+            deadline = time.monotonic() + 8
+            # A staging rename does not change the link count. Wait until
+            # at least one source has actually been unlinked before truncating.
+            while os.fstat(first.fileno()).st_nlink and self.proc.poll() is None:
+                self.assertLess(time.monotonic(), deadline)
+            self.assertEqual(os.fstat(first.fileno()).st_nlink, 0)
+            if self.proc.poll() is None:
+                out.write_bytes(b"new")
+                if interrupt:
+                    self.proc.send_signal(signal.SIGINT)
+        status = self.proc.wait(timeout=8)
+        backups = list(out.parent.glob(".nekogen-cleanup-*/merged.data"))
+        if status == 0 and not backups:
+            # Cleanup may have finished before the competing write landed.
+            self.assertFalse(current.exists())
+            return
+        (backup,) = backups
+        self.assertEqual(out.read_bytes(), b"new")
+        self.assertEqual(backup.read_bytes(), expected)
+        self.assertNotEqual(status, 0)
+        self.expect(b"Recovery file retained")
+        self.expect(os.fsencode(backup.parent.name + "/" + backup.name))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Observe first unlink during cleanup")
+    def test_cleanup_retains_recovery_copy_after_truncation(self):
+        paths = self.many_pairs(self.root)
+        out = self.root / "out.data"
+        self.start("merge", out, *paths)
+        self.expect(b"Write merged JSON?")
+        self.truncate_during_cleanup(paths[0], out)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Observe first unlink during cleanup")
+    def test_quit_interrupt_reports_recovery_file(self):
+        folder = self.root / "output"
+        self.many_pairs(folder)
+        self.start(*self.run_args("current", 2, "B"))
+        deadline = time.monotonic() + 8
+        while not any(self.root.glob("current.*")):
+            self.assertTrue(time.monotonic() < deadline and self.proc.poll() is None)
+            time.sleep(.01)
+        os.write(self.fd, b"q\n")
+        self.answer(b"Merge this run", b"y")
+        self.expect(b"Write merged JSON?")
+        (current,) = folder.glob("current_*.data")
+        (out,) = (folder / "exports").glob("*.data")
+        self.truncate_during_cleanup(current, out, interrupt=True)
+
+    def test_no_prompt_and_changed_result(self):
+        out = self.root / "changed.data"
+        self.start("merge", out, self.raw, "--no-prompt")
+        self.assertEqual(self.proc.wait(timeout=5), 0)
+        self.start("merge", out, self.raw)
+        self.expect(b"Write merged JSON?")
+        out.write_bytes(b"x" * 64)
+        os.write(self.fd, b"y\n")
+        self.assertNotEqual(self.proc.wait(timeout=5), 0)
+        self.assertFalse(out.with_suffix(".meta.json").exists())
+        self.assertFalse(out.with_suffix(".zip").exists())
+
+    def test_changed_files_prevent_any_cleanup(self):
+        first = self.generate("first", 1, "A")
+        for case in ("data", "json", "result"):
+            with self.subTest(case=case):
+                last = self.generate("last" + case, 2, "B")
+                out = self.root / f"{case}.data"
+                self.start("merge", out, first, last)
+                self.answer(b"Write merged JSON?", b"n")
+                self.answer(b"Compress now? [y/N]", b"n")
+                self.expect(DELETE)
+                path = {"data": last, "json": last.with_suffix(".meta.json"), "result": out}[case]
+                other = self.root / "external"
+                replacement = b"x" * path.stat().st_size
+                other.write_bytes(replacement)
+                os.replace(other, path)
+                os.write(self.fd, b"yes\n")
+                self.assertNotEqual(self.proc.wait(timeout=5), 0)
+                self.assertEqual(path.read_bytes(), replacement)
+                self.check_pair(first, True)
+                self.check_pair(last, True)
+                self.assertFalse(list(self.root.rglob(".nekogen-cleanup-*")))
+
+    def test_manual_quit(self):
+        earlier = self.generate("first", 1, " Ari ")
+        output = earlier.parent
+        for merge in (False, True):
+            name = "current" if merge else "alone"
+            self.start(*self.run_args(name, 2, " Zoe "))
+            deadline = time.monotonic() + 8
+            while not any(self.root.glob(f"{name}.*")):
+                self.assertTrue(time.monotonic() < deadline and self.proc.poll() is None)
+                time.sleep(.01)
+            os.write(self.fd, b"q\n")
+            self.answer(b"Merge this run", b"y" if merge else b"n")
+            (current,) = output.glob(f"{name}_*.data")
+            if merge:
+                self.answer(b"Write merged JSON?", b"y")
+            self.answer(b"Compress now?", b"1")
+            if merge:
+                # "alone" has the same data as "current" and must be skipped.
+                self.expect(DELETE)
+                data = output / "exports" / f"{current.stem}_merged.data"
+                self.check_metadata(data, [current, earlier], "Zoe & Ari")
+                os.write(self.fd, b"y\n")
+            else:
+                data = current
+                self.assertNotIn(b"Write merged JSON?", self.transcript)
+            self.assertEqual(self.proc.wait(timeout=5), 0)
+            (skipped,) = output.glob("alone_*.data")
+            self.check_pair(skipped, True)
+            self.check_pair(earlier, not merge)
+            self.check_pair(current, not merge)
+            self.check_archive(output / "exports" / f"{data.stem}.zip",
+                               data, data.with_suffix(".meta.json"))
+
+    def test_raw_inputs_and_choices(self):
+        cases = [(b"n", b"y"), (b"y", b"2"), (b"n", b""), (b"y", b"y")]
+        for i, (json_reply, choice) in enumerate(cases):
+            with self.subTest(choice=choice):
+                out = self.root / f"out{i}.data"
+                self.start("merge", out, self.raw)
+                self.answer(b"Write merged JSON?", json_reply)
+                self.answer(b"Compress now? [y/N]" if json_reply == b"n" else b"Compress now?", choice)
+                self.assertEqual(self.proc.wait(timeout=5), 0)
+                self.assertEqual(out.read_bytes(), self.raw.read_bytes())
+                self.assertEqual(out.with_suffix(".meta.json").exists(), json_reply == b"y")
+                if choice == b"2" or (json_reply == b"n" and choice == b"y"):
+                    self.check_archive(out.with_suffix(".zip"), out)
+                else:
+                    self.assertFalse(out.with_suffix(".zip").exists())
+
+    def test_preserve_completed_files(self):
+        for case in ("cancel", "existing", "changed"):
+            with self.subTest(case=case):
+                out = self.root / f"{case}.data"
+                archive = out.with_suffix(".zip")
+                self.start("merge", out, self.raw)
+                self.answer(b"Write merged JSON?", b"y")
+                self.expect(b"Compress now?")
+                if case == "cancel":
+                    self.proc.send_signal(signal.SIGINT)
+                    self.assertIn(self.proc.wait(timeout=5), (0, 130))
+                else:
+                    if case == "existing":
+                        archive.write_bytes(b"keep")
+                    else:
+                        out.write_bytes(b"x" * 32)
+                    os.write(self.fd, b"1\n")
+                    self.assertNotEqual(self.proc.wait(timeout=5), 0)
+                self.assertTrue(out.with_suffix(".meta.json").is_file())
+                expected = b"x" * 32 if case == "changed" else self.raw.read_bytes()
+                self.assertEqual(out.read_bytes(), expected)
+                if case == "existing":
+                    self.assertEqual(archive.read_bytes(), b"keep")
+                else:
+                    self.assertFalse(archive.exists())
+                self.assertFalse(list(self.root.glob(".tmp*")))
+
+
+if __name__ == "__main__":
+    binary = Path(sys.argv.pop(1)).resolve()
+    unittest.main()
