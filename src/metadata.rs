@@ -4,7 +4,7 @@ use crate::export::{check_cancelled, Dataset};
 use crate::tools::REC_BYTES;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -127,12 +127,15 @@ fn valid_hash(value: &str) -> bool {
 }
 
 impl Details {
-    fn matches(&self, input: &Dataset) -> bool {
-        self.data_file.rsplit(['/', '\\']).next() == input.path.file_name().and_then(|s| s.to_str())
-            && self.data_bytes == input.bytes
+    fn describes(&self, path: &Path, bytes: u64) -> bool {
+        self.data_file.rsplit(['/', '\\']).next() == path.file_name().and_then(|s| s.to_str())
+            && self.data_bytes == bytes
             && self.record_bytes == REC_BYTES
-            && self.total_positions.checked_mul(REC_BYTES as u64) == Some(input.bytes)
-            && self.sha256.eq_ignore_ascii_case(&input.sha256)
+            && self.total_positions.checked_mul(REC_BYTES as u64) == Some(bytes)
+    }
+
+    fn matches(&self, input: &Dataset) -> bool {
+        self.describes(&input.path, input.bytes) && self.sha256.eq_ignore_ascii_case(&input.sha256)
     }
 
     fn lineage(&self) -> Option<Lineage> {
@@ -142,7 +145,11 @@ impl Details {
         let mut total = 0u64;
         let mut lineage = Lineage::default();
         let root = self.sha256.to_ascii_lowercase();
-        for source in self.sources.as_ref()? {
+        for source in self
+            .sources
+            .as_ref()
+            .filter(|sources| !sources.is_empty())?
+        {
             if source.data_file.is_empty()
                 || source.data_bytes % REC_BYTES as u64 != 0
                 || !valid_hash(&source.sha256)
@@ -153,6 +160,14 @@ impl Details {
             }
             total = total.checked_add(source.data_bytes)?;
             if source.data_bytes == 0 {
+                // These sources supply no chunks to the segment verifier.
+                if !source
+                    .sha256
+                    .eq_ignore_ascii_case(&format!("{:x}", Sha256::digest([])))
+                    || !source.lineage.source_hashes.is_empty()
+                {
+                    return None;
+                }
                 continue;
             }
             let hash = source.sha256.to_ascii_lowercase();
@@ -169,52 +184,126 @@ impl Details {
                 .extend_from_slice(&source.lineage.source_history);
         }
         lineage.normalize(&root)?;
-        (total == self.data_bytes && total != 0).then_some(lineage)
+        (total == self.data_bytes).then_some(lineage)
     }
 }
 
-// For plain merges the source files are consecutive byte ranges. Check
-// them during the whole-file scan, even when a range crosses buffer boundaries.
-// Shuffling removes those boundaries, so only the overall hash is verifiable.
-fn verify_contents(
-    input: &Dataset,
-    details: &Details,
-    buf: &mut [u8],
-    cancelled: &AtomicBool,
-) -> Option<()> {
-    let Some(sources) = details
-        .sources
-        .as_ref()
-        .filter(|_| details.shuffled != Some(true))
-    else {
-        return input.stream_verified(buf, cancelled, |_| Ok(())).ok();
-    };
-    let mut parts = sources.iter().filter(|s| s.data_bytes > 0).peekable();
-    let mut offset = 0;
-    let mut digest = Sha256::new();
-    input
-        .stream_verified(buf, cancelled, |mut bytes| {
-            while !bytes.is_empty() {
-                let part = parts
-                    .peek()
-                    .ok_or_else(|| std::io::Error::other("Missing source"))?;
-                let n = (part.data_bytes - offset).min(bytes.len() as u64) as usize;
-                digest.update(&bytes[..n]);
-                bytes = &bytes[n..];
-                offset += n as u64;
-                if offset == part.data_bytes {
-                    if !format!("{:x}", digest.finalize_reset()).eq_ignore_ascii_case(&part.sha256)
-                    {
-                        return Err(std::io::Error::other("Source hash mismatch"));
-                    }
-                    parts.next();
-                    offset = 0;
-                }
-            }
-            Ok(())
+// Verify plain source ranges as they pass through either the quit scan or
+// the standalone merger. A range can start or end anywhere inside a buffer.
+struct Segments {
+    pending: VecDeque<(u64, String)>,
+    hash: Sha256,
+}
+
+impl Segments {
+    fn new(details: Details) -> Option<Self> {
+        if details.shuffled == Some(true) {
+            return None; // Only the whole-file digest survives a shuffle.
+        }
+        let pending = details
+            .sources?
+            .into_iter()
+            .filter(|part| part.data_bytes > 0)
+            .map(|part| (part.data_bytes, part.sha256))
+            .collect();
+        Some(Self {
+            pending,
+            hash: Sha256::new(),
         })
-        .ok()?;
-    parts.next().is_none().then_some(())
+    }
+
+    fn update(&mut self, mut bytes: &[u8]) -> std::io::Result<()> {
+        while !bytes.is_empty() {
+            let (left, expected) = self
+                .pending
+                .front_mut()
+                .ok_or_else(|| std::io::Error::other("Missing source"))?;
+            let n = (*left).min(bytes.len() as u64) as usize;
+            self.hash.update(&bytes[..n]);
+            bytes = &bytes[n..];
+            *left -= n as u64;
+            if *left == 0 {
+                if !format!("{:x}", self.hash.finalize_reset()).eq_ignore_ascii_case(expected) {
+                    return Err(std::io::Error::other("Source hash mismatch"));
+                }
+                self.pending.pop_front();
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_merge(value: &serde_json::Value) -> bool {
+    value.get("kind").is_some() || value.get("sources").is_some()
+}
+
+// Only interactive CLI merges can create new JSON or offer source cleanup.
+// Capture the history before reading and validate it against those exact
+// bytes, including when a new shuffle destroys their original boundaries.
+#[derive(Default)]
+pub(crate) struct InputDigest {
+    whole: Sha256,
+    expected: Option<String>,
+    segments: Option<Segments>,
+    lineage: Lineage,
+}
+
+impl InputDigest {
+    pub(crate) fn new(path: &Path, bytes: u64) -> Result<Self, String> {
+        let sidecar = companion(path, "meta.json");
+        let invalid = || format!("Invalid merge history in '{}'", sidecar.display());
+        let (file, _) = crate::publication::open_input(&sidecar)?;
+        let value = serde_json::from_reader(BufReader::new(file)).map_err(|_| invalid())?;
+        if !is_merge(&value) {
+            return Ok(Self::default());
+        }
+        let details: Details = serde_json::from_value(value).map_err(|_| invalid())?;
+        if !details.describes(path, bytes) || !valid_hash(&details.sha256) {
+            return Err(invalid());
+        }
+        let lineage = details.lineage().ok_or_else(invalid)?;
+        Ok(Self {
+            whole: Sha256::new(),
+            expected: Some(details.sha256.to_ascii_lowercase()),
+            segments: Segments::new(details),
+            lineage,
+        })
+    }
+
+    pub(crate) fn update(&mut self, path: &Path, chunk: &[u8]) -> std::io::Result<()> {
+        self.whole.update(chunk);
+        if let Some(segments) = &mut self.segments {
+            segments.update(chunk).map_err(|error| {
+                std::io::Error::other(format!(
+                    "Invalid merge history in '{}': {error}",
+                    companion(path, "meta.json").display()
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify(&self, path: &Path) -> Result<(), String> {
+        if self
+            .segments
+            .as_ref()
+            .is_some_and(|s| !s.pending.is_empty())
+            || self
+                .expected
+                .as_ref()
+                .is_some_and(|hash| *hash != format!("{:x}", self.whole.clone().finalize()))
+        {
+            return Err(format!(
+                "Invalid merge history in '{}': data checksum mismatch",
+                companion(path, "meta.json").display()
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> (String, Lineage) {
+        (format!("{:x}", self.whole.finalize()), self.lineage)
+    }
 }
 
 // Never use a name from the sidecar to locate another file. Only the sibling
@@ -227,7 +316,7 @@ pub(crate) fn verified_candidate(
     let originals = crate::cleanup::Originals::snapshot(path)?;
     let (file, _) = crate::publication::open_input(&companion(path, "meta.json")).ok()?;
     let value: serde_json::Value = serde_json::from_reader(BufReader::new(file)).ok()?;
-    let is_merge = value.get("kind").is_some() || value.get("sources").is_some();
+    let is_merge = is_merge(&value);
     if !is_merge {
         // A generated run must have the full finalization record.
         crate::writer::RunMetadata::deserialize(&value).ok()?;
@@ -252,7 +341,17 @@ pub(crate) fn verified_candidate(
     {
         return None;
     }
-    verify_contents(&input, &details, buf, cancelled)?;
+    let mut segments = Segments::new(details);
+    input
+        .stream_verified(buf, cancelled, |chunk| {
+            segments
+                .as_mut()
+                .map_or(Ok(()), |parts| parts.update(chunk))
+        })
+        .ok()?;
+    if segments.is_some_and(|parts| !parts.pending.is_empty()) {
+        return None;
+    }
     input.originals.as_ref()?.matches(path).then_some(input)
 }
 
@@ -348,16 +447,8 @@ pub(crate) fn merged_json(
         check_cancelled(cancelled)?;
         let details = matching_details(input);
         games = games.and_then(|total| total.include(details.as_ref()?));
-        // The quit scan can fill in legacy links while their files still
-        // exist. Explicit CLI merges inherit hashes from each paired JSON.
-        let lineage = if input.lineage.source_hashes.is_empty() {
-            details
-                .as_ref()
-                .and_then(Details::lineage)
-                .unwrap_or_default()
-        } else {
-            input.lineage.clone()
-        };
+        // Both entry points supply verified history. Never re-import
+        // unchecked source hashes from a sidecar when writing new JSON.
         let contributor = details.map(|m| m.contributor.trim().to_owned());
         if let Some(name) = &contributor {
             contributors.add(name);
@@ -366,7 +457,7 @@ pub(crate) fn merged_json(
             data_file: filename(&input.path)?,
             data_bytes: input.bytes,
             sha256: &input.sha256,
-            lineage,
+            lineage: input.lineage.clone(),
             contributor,
         });
     }

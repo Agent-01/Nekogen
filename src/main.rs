@@ -344,6 +344,13 @@ fn main() {
                     return Ok(());
                 }
             }
+            // Only regular destinations can publish metadata or offer cleanup.
+            // Keep direct streams and symlink outputs on the raw merge path.
+            let offer_export = interactive
+                && match output.symlink_metadata() {
+                    Ok(meta) => meta.is_file(),
+                    Err(error) => error.kind() == io::ErrorKind::NotFound,
+                };
             let (merged, sources) = tools::merge_data(
                 &output,
                 plan,
@@ -351,9 +358,9 @@ fn main() {
                 seed,
                 mem_mb,
                 temp_dir.as_deref(),
-                interactive,
+                offer_export,
             )?;
-            if interactive && output.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            if offer_export && output.symlink_metadata().is_ok_and(|m| m.is_file()) {
                 let keys = keyboard.get_or_insert_with(|| keyboard::Keyboard::new(true));
                 prompt::offer_cli_export(keys, &merged, &sources, shuffle)?;
             }

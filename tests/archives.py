@@ -648,6 +648,133 @@ class Archives(unittest.TestCase):
         self.assertNotIn(b"exports/", self.transcript.split(b"Merge this run")[-1])
         self.check_quit_selection(current, b"A", [a], "Zoe & A")
 
+    def test_cli_rejects_bad_history_before_it_can_reach_the_quit_picker(self):
+        a = self.generate("a", 1, "A")
+        b = self.generate("b", 2, "B")
+        c = self.generate("c", 3, "C")
+        ab = self.make_export("ab", [a, b])
+        meta = ab.with_suffix(".meta.json")
+        valid = meta.read_bytes()
+        out = ab.parent / "abc.data"
+        out.write_bytes(b"previous result")
+        for bad_hash, flags in [("0" * 64, []), ("0" * 63, []),
+                                ("0" * 64, ["--shuffle", "--seed", "42"])]:
+            with self.subTest(length=len(bad_hash), flags=flags):
+                info = json.loads(valid)
+                info["sources"][0]["sha256"] = bad_hash
+                meta.write_text(json.dumps(info))
+                before = {p: p.read_bytes() for p in self.root.rglob("*.data")}
+                before.update({p: p.read_bytes() for p in self.root.rglob("*.meta.json")})
+                self.start("merge", out, ab, c, *flags)
+                self.expect(b"Invalid merge history")
+                self.assertEqual(self.proc.wait(timeout=5), 1)
+                self.assertIn(b"ab.meta.json", self.transcript)
+                self.assertNotIn(CLEANUP, self.transcript)
+                self.assertFalse(out.with_suffix(".meta.json").exists())
+                for path, content in before.items():
+                    self.assertEqual(path.read_bytes(), content)
+
+        # Repair only the sidecar, keep the same bytes, and clean the intermediate.
+        meta.write_bytes(valid)
+        abc = self.make_export("abc", [ab, c], cleanup=True)
+        current = self.quit_to_picker("current")
+        self.check_quit_selection(current, b"A", [abc], "Zoe & A & B & C")
+
+    def test_cli_checks_segments_across_external_shuffle_buffers(self):
+        first = self.generate("first", 1, "A")
+        large = self.root / "large.data"
+        large.write_bytes(self.raw.read_bytes() * 33000)
+        plain = self.make_export("plain", [first, large, self.raw])
+        meta = plain.with_suffix(".meta.json")
+        info = json.loads(meta.read_text())
+        info["sources"][1]["sha256"] = "0" * 64
+        meta.write_text(json.dumps(info))
+        out = self.root / "next.data"
+        args = ("merge", out, plain, "--shuffle", "--mem-mb", "1", "--seed", "17")
+        self.start(*args)
+        self.expect(b"Invalid merge history")
+        self.assertEqual(self.proc.wait(timeout=5), 1)
+        self.assertFalse(out.exists())
+        self.assertFalse(list(self.root.glob(".nekogen_merge_tmp_*")))
+        self.check_pair(plain, True)
+        info["sources"][1]["sha256"] = hashlib.sha256(large.read_bytes()).hexdigest()
+        meta.write_text(json.dumps(info))
+        self.start(*args, watch_tty=True)
+        self.answer(b"Write merged JSON?", b"y")
+        self.press(b"Compress now?", ENTER)
+        self.press(CLEANUP, ENTER)
+        self.finish_menu()
+        merged = json.loads(out.with_suffix(".meta.json").read_text())
+        self.assertEqual(merged["sources"][0]["source_hashes"],
+                         [source["sha256"] for source in info["sources"]])
+
+    def test_cli_checks_shuffled_digest_only_for_selected_export_inputs(self):
+        a = self.generate("a", 1, "A")
+        b = self.generate("b", 2, "B")
+        ab = self.make_export("ab", [a, b], shuffle=True)
+        meta = ab.with_suffix(".meta.json")
+        info = json.loads(meta.read_bytes())
+        info["sha256"] = "0" * 64
+        meta.write_text(json.dumps(info))
+        out = self.root / "selected.data"
+        self.start("merge", out, ab)
+        self.expect(b"Invalid merge history")
+        self.assertEqual(self.proc.wait(timeout=5), 1)
+        self.assertFalse(out.exists())
+
+        self.start("merge", out, "--select", a, ab, watch_tty=True)
+        self.press(b"Select datasets to merge", b" " + ENTER)
+        self.answer(b"Write merged JSON?", b"y")
+        self.press(b"Compress now?", ENTER)
+        self.press(CLEANUP, ENTER)
+        self.finish_menu()
+        self.check_metadata(out, [a], "A")
+
+        # Unattended merges take raw bytes and never inherit a sidecar.
+        raw = self.root / "copy.data"
+        self.start("merge", raw, ab, "--no-prompt")
+        self.assertEqual(self.proc.wait(timeout=5), 0)
+        self.assertEqual(raw.read_bytes(), ab.read_bytes())
+        self.assertFalse(raw.with_suffix(".meta.json").exists())
+        self.check_pair(ab, True)
+
+    def test_cli_distinguishes_truncated_and_genuine_empty_merges(self):
+        empty = self.root / "empty.data"
+        empty.touch()
+        out = self.root / "out.data"
+        for original in (self.raw, empty):
+            prior = self.root / f"prior-{original.name}"
+            meta = prior.with_suffix(".meta.json")
+            self.start("merge", prior, empty, original, watch_tty=True)
+            self.answer(b"Write merged JSON?", b"y")
+            self.press(b"Compress now?", ENTER)
+            self.finish_menu()
+            valid = meta.read_bytes()
+            if original == empty:
+                self.start("merge", out, prior, watch_tty=True)
+                self.answer(b"Write merged JSON?", b"n")
+                self.answer(b"Compress now?", b"n")
+                self.finish_menu()
+                self.assertEqual(out.read_bytes(), b"")
+
+            for case in ("empty segment", "empty file"):
+                info = json.loads(valid)
+                if case == "empty segment":
+                    info["sources"][0]["sha256"] = "0" * 64
+                elif original == empty:
+                    info["sha256"] = "0" * 64
+                else:
+                    prior.write_bytes(b"")  # Intact JSON still declares one record.
+                meta.write_text(json.dumps(info))
+                for extra in ([], [self.raw, "--shuffle"]):
+                    with self.subTest(original=original.name, case=case, extra=extra):
+                        out.write_bytes(b"P" * 64)
+                        self.start("merge", out, prior, *extra)
+                        self.expect(b"Invalid merge history")
+                        self.assertEqual(self.proc.wait(timeout=5), 1)
+                        self.assertEqual(out.read_bytes(), b"P" * 64)
+                        self.check_pair(prior, True)
+
     def test_keyboard_subset_merge_and_cleanup(self):
         untouched = self.generate("c", 3, "Cora")
         first = self.generate("a", 1, "Ari")
@@ -1181,6 +1308,8 @@ class Archives(unittest.TestCase):
                     if case == "data":
                         source.write_bytes(b"z" * source.stat().st_size)
                         info["sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+                        # This single-source merge still has valid history. Only the ZIP is stale.
+                        info["sources"][0]["sha256"] = info["sha256"]
                     else:
                         info["contributor"] = "Changed contributor"
                     meta.write_text(json.dumps(info))

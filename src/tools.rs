@@ -1,5 +1,6 @@
 use crate::chess::{perft, Board, XorShift64};
 use crate::export::Dataset;
+use crate::metadata::InputDigest;
 use crate::publication::open_input;
 use crate::shutdown::check_cancelled;
 use bulletformat::{BulletFormat, ChessBoard};
@@ -156,7 +157,7 @@ struct MergeInput<'a> {
     initial: fs::Metadata,
     // Only original inputs to an interactive merge need provenance. Hash
     // the bytes actually read, before shuffling and without a second pass.
-    digest: Option<std::cell::RefCell<Sha256>>,
+    digest: Option<Box<std::cell::RefCell<InputDigest>>>,
     originals: Option<Box<crate::cleanup::Originals>>,
 }
 
@@ -183,10 +184,18 @@ impl<'a> MergeInput<'a> {
         })
     }
 
-    fn record(&self, chunk: &[u8]) {
+    fn record(&self, chunk: &[u8]) -> std::io::Result<()> {
         if let Some(hash) = &self.digest {
-            hash.borrow_mut().update(chunk);
+            hash.borrow_mut().update(self.path, chunk)?;
         }
+        Ok(())
+    }
+
+    fn verify_digest(&self) -> Result<(), String> {
+        if let Some(hash) = &self.digest {
+            hash.borrow().verify(self.path)?;
+        }
+        Ok(())
     }
 
     fn check_size(&self, bytes: u64) -> Result<(), String> {
@@ -227,10 +236,11 @@ impl<'a> MergeInput<'a> {
             self.initial.len(),
             buf,
             |chunk| {
-                self.record(chunk);
+                self.record(chunk)?;
                 consume(chunk)
             },
-        )?)
+        )?)?;
+        self.verify_digest()
     }
 }
 
@@ -346,7 +356,7 @@ fn stream_file(
         if n == 0 {
             return Ok(bytes);
         }
-        consume(&buf[..n]).map_err(|e| format!("Failed writing output: {e}"))?;
+        consume(&buf[..n]).map_err(|e| format!("Failed processing '{}': {e}", path.display()))?;
     }
 }
 
@@ -382,8 +392,9 @@ fn shuffle_and_write_files(
             check_cancelled()?;
             f.read_exact(chunk)
                 .map_err(|e| format!("Failed reading '{}': {e}", input.path.display()))?;
-            input.record(chunk);
+            input.record(chunk).map_err(|e| e.to_string())?;
         }
+        input.verify_digest()?;
         offset = end;
     }
     if offset != size {
@@ -666,7 +677,13 @@ fn merge_data_impl(
         for input in &mut plan.selected {
             check_cancelled()?;
             input.originals = crate::cleanup::Originals::snapshot(input.path);
-            input.digest = Some(Default::default());
+            let digest = match &input.originals {
+                Some(files) if files.matches(input.path) => {
+                    InputDigest::new(input.path, input.initial.len())?
+                }
+                _ => InputDigest::default(),
+            };
+            input.digest = Some(Box::new(std::cell::RefCell::new(digest)));
         }
     }
     let inputs = &plan.selected;
@@ -683,9 +700,6 @@ fn merge_data_impl(
     let mut hasher = Sha256::new();
     let scratch = (shuffle && total_bytes > mem_budget_bytes).then_some(temp_dir.unwrap_or(parent));
     write_merge_output(out_path, &plan, total_bytes, scratch, |w| {
-        if total_recs == 0 {
-            return Ok(());
-        }
         if !shuffle {
             let mut buf = vec![0u8; STREAM_BYTES];
             for input in inputs {
@@ -738,12 +752,13 @@ fn merge_data_impl(
         .selected
         .into_iter()
         .filter_map(|input| {
-            input.digest.map(|hash| Dataset {
+            let (sha256, lineage) = input.digest?.into_inner().finish();
+            Some(Dataset {
                 path: input.path.to_owned(),
-                lineage: Default::default(),
+                lineage,
                 originals: input.originals,
                 bytes: input.initial.len(),
-                sha256: format!("{:x}", hash.into_inner().finalize()),
+                sha256,
             })
         })
         .collect();
