@@ -200,7 +200,9 @@ def run(binary, root, name, score):
     assert len(raw) == (0 if name == "startup" else 32)
     assert hashlib.sha256(raw).hexdigest() == meta["sha256"]
     if name == "rapid":
-        (archive,) = (output / "exports").iterdir()
+        (archive,) = (output / "exports").glob("*.zip")
+        checksum = json.loads(archive.with_suffix(".zip.sha256.json").read_text())
+        assert checksum["zip_sha256"] == hashlib.sha256(archive.read_bytes()).hexdigest()
         with zipfile.ZipFile(archive) as z:
             assert z.namelist() == [Path(meta["data_file"]).name]
             assert z.read(z.namelist()[0]) == raw

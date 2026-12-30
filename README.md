@@ -51,24 +51,20 @@ Use **↑ / ↓** to move, **Space** to check or uncheck a file, and **A** to se
 1. **Merge this run with earlier datasets?** Nekogen looks in the configured data directory (default `output/`) and its `exports/` subdirectory. It checks each `.data` and `.meta.json` pair against the filename, record count, byte length and SHA-256 checksum. Large files take time to verify. The menu appears only when at least one eligible dataset exists. Totals include the current run. Enter with nothing checked skips merging. A merge writes `exports/<run_id>_merged.data`.
 2. **Write merged JSON?** After a successful merge, choose Yes to write `<run_id>_merged.meta.json` beside the data.
 3. **Compress now?** Choose **1** for one ZIP containing the data and JSON, **2** for a data-only ZIP, or **Skip compression**. If you declined merged JSON, choose Yes or No for a data-only ZIP. If you skipped merging, the original run already has JSON, so the three choices apply to that run.
-4. **Select original datasets to delete** lists verified inputs from this merge. Each `.data` row includes its `.meta.json`. Each **ZIP** row is a separate choice and includes its local checksum record. Every row starts unchecked. Use **Space** to toggle a row, **A** to select or clear everything, or **Esc** to keep everything. The size estimate includes both files in each row. Hard links, clones and sparse files can affect actual space freed.
+4. **Select original datasets to delete** lists verified inputs from this merge. Each `.data` row includes its `.meta.json`. Each **ZIP** row selects the archive and its adjacent `.zip.sha256.json` file separately from the data pair. Every row starts unchecked. Use **Space** to toggle a row, **A** to select or clear everything, or **Esc** to keep everything. The size estimate includes both files in each row. Hard links, clones and sparse files can affect actual space freed.
 5. Review the full paths of the selected files. When ZIPs are selected, the question is **Delete selected files?** Otherwise it is **Delete original data and JSON pairs?** Only a fresh Yes permanently removes those files. No is the default. Both cleanup steps discard queued answers. If you declined merged JSON, deleting originals can remove the last copy of their metadata.
 
 A merged archive is named `exports/<run_id>_merged.zip`. A single-run archive is named `exports/<run_id>.zip`. Extract the ZIP before training or running `inspect`. Nekogen uses standard DEFLATE and switches to ZIP64 for large files. Your extractor must support ZIP64 for those files. Older `.data.gz` archives remain usable with a gzip extractor.
 
 **ZIP checksums and cleanup**
 
-Nekogen computes SHA-256 over the finished ZIP, including its final headers and directory. The checksum record binds the archive to the source data and, when bundled, the exact JSON. It is saved separately under your user account. The archive contains only the files you chose.
+Nekogen saves the checksum beside the ZIP. For example, `output/exports/run.zip` gets `output/exports/run.zip.sha256.json`. The record contains the SHA-256 of the finished ZIP, the source data checksum and, if bundled, the JSON checksum. The ZIP contains only the files you chose. Nekogen never reads or writes ZIP checksums in your user profile.
 
-| Platform | Checksum directory |
-| --- | --- |
-| macOS | `~/Library/Application Support/Nekogen/zip-checksums/` |
-| Linux | `$XDG_STATE_HOME/nekogen/zip-checksums/`, defaulting to `~/.local/state/nekogen/zip-checksums/` |
-| Windows | `%LOCALAPPDATA%\Nekogen\zip-checksums\` |
+If the checksum file already exists or cannot be saved, Nekogen warns you and keeps the completed ZIP. It never overwrites a checksum file.
 
-On a later merge, Nekogen checks for each direct input's ZIP beside the data or in its `exports/` folder. It streams the compressed bytes to verify the saved checksum before offering deletion, then rechecks selected archives after confirmation. **Cleanup never opens ZIP entries or extracts files.** Large archives can take time to hash. The ZIP created by the current merge is kept.
+On a later merge, Nekogen looks for each direct input's ZIP beside the data or in its `exports/` folder. It streams the compressed bytes to verify the checksum before offering deletion and again after confirmation. **Cleanup never opens ZIP entries or extracts files.** Large archives can take time to hash. The ZIP created by the current merge is kept.
 
-If a ZIP is moved, replaced, changed or lacks a matching local record, Nekogen leaves it alone. If the checksum cannot be saved, the ZIP remains usable. A checksum verifies that the archive matches what Nekogen wrote. It assumes you control the local checksum directory. It cannot certify the safety of a downloaded ZIP.
+Nekogen skips moved, replaced or changed ZIPs, symlinks and archives without a matching checksum record. On macOS and Linux the record must belong to you and have owner-only permissions. Keep the folder under your control. Someone who can replace both files can forge a matching pair, so a checksum alone cannot establish who created the ZIP or whether it is safe to open.
 
 **Avoiding duplicate data on quit**
 
@@ -87,7 +83,7 @@ Cleanup applies only to the listed, verified pairs and separately selected ZIPs.
 
 **Ctrl+C during shutdown**
 
-Press Ctrl+C a second time while generation is still stopping to force quit. This can leave a run incomplete. Once the run is saved and the optional export starts, the first Ctrl+C cancels the scan, question, merge or compression and removes unfinished output. A second Ctrl+C during cancellation forces exit and can leave temporary files. During deletion, cancellation stops between pairs. Already deleted pairs stay deleted. If cleanup is interrupted by a forced exit, check for hidden `.nekogen-cleanup-*` recovery directories beside the inputs and result and in the checksum directory. Typing `q` never counts as a Ctrl+C press.
+Press Ctrl+C a second time while generation is still stopping to force quit. This can leave a run incomplete. Once the run is saved and the optional export starts, the first Ctrl+C cancels the scan, question, merge or compression and removes unfinished output. A second Ctrl+C during cancellation forces exit and can leave temporary files. During deletion, cancellation stops between pairs. Already deleted pairs stay deleted. If cleanup is interrupted by a forced exit, check for hidden `.nekogen-cleanup-*` recovery directories beside the inputs, ZIPs and result. Typing `q` never counts as a Ctrl+C press.
 
 On Linux and macOS, each engine runs in a separate process group. If you use a launcher, keep its engine in that group so Nekogen can stop both when the engine ignores the normal UCI shutdown commands.
 

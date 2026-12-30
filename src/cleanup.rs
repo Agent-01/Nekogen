@@ -4,7 +4,7 @@ use crate::export::{check_cancelled, Dataset};
 use crate::metadata::{companion, matching_pair};
 use crate::publication::{matches_file, open_input, unchanged};
 use crate::tools::STREAM_BYTES;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -70,9 +70,9 @@ struct Archive {
 }
 
 impl Archive {
-    fn snapshot(data: &Path, path: &Path) -> Option<Self> {
+    fn snapshot(path: &Path) -> Option<Self> {
         let zip = Original::snapshot(path)?;
-        let receipt = Original::snapshot(&crate::zip_checksum::receipt_path(data, path)?)?;
+        let receipt = Original::snapshot(&crate::zip_checksum::receipt_path(path))?;
         Some(Self { zip, receipt })
     }
 }
@@ -91,12 +91,12 @@ impl Originals {
         let mut archives = Vec::new();
         // CLI exports are siblings. Single-run archives go in exports/.
         let zip = companion(path, "zip");
-        if let Some(archive) = Archive::snapshot(path, &zip) {
+        if let Some(archive) = Archive::snapshot(&zip) {
             archives.push(archive);
         }
         let exports = path.with_file_name("exports");
         if exports.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-            if let Some(archive) = Archive::snapshot(path, &exports.join(zip.file_name()?)) {
+            if let Some(archive) = Archive::snapshot(&exports.join(zip.file_name()?)) {
                 archives.push(archive);
             }
         }
@@ -125,8 +125,7 @@ enum Kind {
     Archive,
 }
 
-// A picker row always describes two files. The checksum for a ZIP lives in
-// private user state, possibly on a different volume from the archive.
+// A picker row describes a file and its sibling metadata or checksum.
 #[derive(Clone, Copy)]
 pub(crate) struct Pair<'a> {
     file: &'a Original,
@@ -165,6 +164,7 @@ pub(crate) fn candidates<'a>(
     cancelled: &AtomicBool,
 ) -> Result<Vec<Pair<'a>>, String> {
     let mut seen = HashSet::new();
+    let mut rejected = BTreeMap::new();
     let mut pairs = Vec::new();
     let mut archives = Vec::new();
     let mut buf = Vec::new();
@@ -198,7 +198,10 @@ pub(crate) fn candidates<'a>(
             }
         }
         for snapshot in snapshots {
-            if !seen.insert(&snapshot.zip.path) {
+            // Different inputs can point to the same ZIP, e.g. sample and
+            // sample.data. Only a valid association claims the archive.
+            let association = (&snapshot.zip.path, &data.path);
+            if seen.contains(&snapshot.zip.path) || rejected.contains_key(&association) {
                 continue;
             }
             if buf.is_empty() {
@@ -213,10 +216,17 @@ pub(crate) fn candidates<'a>(
             };
             if let Err(error) = pair.verify_zip(&mut buf, cancelled) {
                 check_cancelled(cancelled)?;
-                eprintln!("Keeping unverified ZIP {:?} ({error}).", pair.path());
+                rejected.insert(association, error);
             } else {
+                seen.insert(&snapshot.zip.path);
                 archives.push(pair);
             }
+        }
+    }
+    // Report a rejected archive once, and only if no other input matched.
+    for ((path, _), error) in rejected {
+        if seen.insert(path) {
+            eprintln!("Keeping unverified ZIP {path:?} ({error}).");
         }
     }
     // Keep the existing data row order and allow ZIPs to be checked separately.
@@ -254,7 +264,6 @@ fn staging_dir(path: &Path) -> Result<PathBuf, String> {
 // cancellation, without overwriting another file that arrived at the old path.
 struct Staged<'a> {
     dir: PathBuf,
-    sidecar_dir: Option<PathBuf>,
     moved: Vec<(&'a Original, PathBuf)>,
 }
 
@@ -262,18 +271,18 @@ impl<'a> Staged<'a> {
     fn stage(pair: &Pair<'a>, moved_ids: &mut HashSet<(u64, u64)>) -> Result<Self, String> {
         let mut stage = Self {
             dir: staging_dir(pair.path())?,
-            sidecar_dir: None,
             moved: Vec::new(),
         };
         if pair.sidecar.path.parent() != pair.path().parent() {
-            stage.sidecar_dir = Some(staging_dir(&pair.sidecar.path)?);
+            return Err("Cleanup files must be in the same folder".into());
         }
-        let sidecar_dir = stage.sidecar_dir.as_ref().unwrap_or(&stage.dir);
-        for (original, directory) in [(pair.sidecar, sidecar_dir), (pair.file, &stage.dir)] {
+        for original in [pair.sidecar, pair.file] {
             // A rename updates ctime for every name of a hard-linked file.
             // Ignore that field only for identities we have already moved.
             original.check(!moved_ids.insert(original.id))?;
-            let target = directory.join(original.path.file_name().ok_or("Missing file name")?);
+            let target = stage
+                .dir
+                .join(original.path.file_name().ok_or("Missing file name")?);
             fs::rename(&original.path, &target)
                 .map_err(|e| format!("Cannot stage '{}': {e}", original.path.display()))?;
             stage.moved.push((original, target));
@@ -326,9 +335,6 @@ impl Drop for Staged<'_> {
                     path.display()
                 );
             }
-        }
-        if let Some(dir) = &self.sidecar_dir {
-            let _ = fs::remove_dir(dir);
         }
         let _ = fs::remove_dir(&self.dir);
     }
@@ -511,11 +517,10 @@ mod tests {
     }
 
     #[test]
-    fn staging_restores_zip_and_receipt_in_separate_directories() {
+    fn staging_restores_zip_and_adjacent_receipt() {
         let root = tempfile::tempdir().unwrap();
-        let state = tempfile::tempdir().unwrap();
         let zip = root.path().join("previous.zip");
-        let record = state.path().join("checksum.json");
+        let record = crate::zip_checksum::receipt_path(&zip);
         fs::write(&zip, b"archive").unwrap();
         fs::write(&record, b"receipt").unwrap();
         let input = Dataset {
@@ -535,11 +540,8 @@ mod tests {
             let staged = Staged::stage(&pair, &mut HashSet::new()).unwrap();
             assert!(!zip.exists() && !record.exists());
             assert!(staged.dir.starts_with(root.path().canonicalize().unwrap()));
-            assert!(staged
-                .sidecar_dir
-                .as_ref()
-                .unwrap()
-                .starts_with(state.path().canonicalize().unwrap()));
+            assert!(staged.dir.join("previous.zip").is_file());
+            assert!(staged.dir.join("previous.zip.sha256.json").is_file());
             // Dropping the plan before deletion simulates cancellation.
         }
         assert_eq!(fs::read(&record).unwrap(), b"receipt");
@@ -553,9 +555,7 @@ mod tests {
         assert!(Staged::stage(&pair, &mut HashSet::new()).is_err());
         assert_eq!(fs::read(&record).unwrap(), b"receipt");
         assert_eq!(fs::read(&zip).unwrap(), b"replacement");
-        for directory in [state.path(), root.path()] {
-            assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
-        }
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
     }
 
     #[test]

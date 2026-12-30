@@ -29,10 +29,12 @@ class Archives(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        # Keep even successful checksum records out of the developer's account.
+        # Isolate the former receipt directory so we can check it stays unused.
         self.env = dict(os.environ, HOME=str(self.root), XDG_STATE_HOME=str(self.root / "state"))
-        self.receipts = self.root / ("Library/Application Support/Nekogen/zip-checksums"
-                                     if sys.platform == "darwin" else "state/nekogen/zip-checksums")
+        self.legacy_receipts = self.root / (
+            "Library/Application Support/Nekogen/zip-checksums"
+            if sys.platform == "darwin" else "state/nekogen/zip-checksums"
+        )
         self.raw = self.root / "raw.data"
         self.raw.write_bytes(bytes(range(32)))
 
@@ -751,12 +753,13 @@ class Archives(unittest.TestCase):
             self.assertEqual(out.read_bytes(), b"keep")
 
     def check_zip_receipt(self, archive, data, include_json=True):
-        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-        records = {p: json.loads(p.read_text()) for p in self.receipts.glob("*.json")}
-        matches = [p for p, r in records.items() if r["zip_sha256"] == digest]
-        self.assertEqual(len(matches), 1, archive)
-        receipt = matches[0]
-        record = records[receipt]
+        receipt = archive.with_suffix(".zip.sha256.json")
+        self.assertTrue(receipt.is_file(), receipt)
+        self.assertFalse(receipt.is_symlink())
+        self.assertFalse(self.legacy_receipts.exists())
+        record = json.loads(receipt.read_text())
+        self.assertRegex(record["path_sha256"], r"^[0-9a-f]{64}$")
+        self.assertEqual(record["zip_sha256"], hashlib.sha256(archive.read_bytes()).hexdigest())
         self.assertEqual(record["zip_bytes"], archive.stat().st_size)
         self.assertEqual(record["data_bytes"], data.stat().st_size)
         self.assertEqual(record["data_sha256"], hashlib.sha256(data.read_bytes()).hexdigest())
@@ -773,9 +776,10 @@ class Archives(unittest.TestCase):
         self.answer(b"Write merged JSON?", b"y")
         self.answer(b"Compress now?", b"1" if include_json else b"2")
         self.finish_menu()
-        self.assertCountEqual(data.parent.iterdir(), [data, meta, archive])
         self.check_archive(archive, data, *([meta] if include_json else []))
-        return data, archive, self.check_zip_receipt(archive, data, include_json)
+        receipt = self.check_zip_receipt(archive, data, include_json)
+        self.assertCountEqual(data.parent.iterdir(), [data, meta, archive, receipt])
+        return data, archive, receipt
 
     def start_zip_cleanup(self, source):
         out = self.root / "next.data"
@@ -809,6 +813,53 @@ class Archives(unittest.TestCase):
         for path, expected in originals.items():
             self.assertEqual(path.read_bytes(), expected)
 
+    def test_zip_checksum_collision_keeps_both_files(self):
+        for symlink in (False, True):
+            with self.subTest(symlink=symlink):
+                data = self.root / ("link.data" if symlink else "existing.data")
+                archive = data.with_suffix(".zip")
+                receipt = archive.with_suffix(".zip.sha256.json")
+                target = self.root / "unrelated.json" if symlink else receipt
+                target.write_bytes(b"keep")
+                if symlink:
+                    receipt.symlink_to(target)
+                self.start("merge", data, self.raw)
+                self.answer(b"Write merged JSON?", b"y")
+                self.answer(b"Compress now?", b"1")
+                self.expect(b"Warning")
+                self.assertEqual(self.proc.wait(timeout=5), 0)
+                self.check_archive(archive, data, data.with_suffix(".meta.json"))
+                self.assertFalse(self.legacy_receipts.exists())
+                self.assertEqual(receipt.is_symlink(), symlink)
+                self.assertEqual(receipt.read_bytes(), b"keep")
+                original = archive.read_bytes()
+                self.start_zip_cleanup(data)
+                os.write(self.fd, b"A" + ENTER)
+                self.answer(DELETE, b"yes")
+                self.finish_menu()
+                self.check_pair(data, False)
+                self.assertEqual(archive.read_bytes(), original)
+                self.assertEqual(receipt.is_symlink(), symlink)
+                self.assertEqual(receipt.resolve(), target.resolve())
+                self.assertEqual(target.read_bytes(), b"keep")
+
+    def test_zip_moved_checksum_does_not_authorize_cleanup(self):
+        data, archive, receipt = self.archived_source("moved")
+        original = archive.read_bytes()
+        checksum = receipt.read_bytes()
+        key = json.loads(checksum)["path_sha256"]
+        self.legacy_receipts.mkdir(parents=True, mode=0o700)
+        legacy = receipt.rename(self.legacy_receipts / f"{key}.json")
+        legacy.chmod(0o600)
+        self.start_zip_cleanup(data)
+        os.write(self.fd, b"A" + ENTER)
+        self.answer(DELETE, b"yes")
+        self.finish_menu()
+        self.check_pair(data, False)
+        self.assertEqual(archive.read_bytes(), original)
+        self.assertEqual(legacy.read_bytes(), checksum)
+        self.assertFalse(receipt.exists())
+
     def test_zip_without_source_json_can_be_removed_independently(self):
         for name in ("plain.data", "other.bin", "upper.DATA", "bare", "empty.data"):
             with self.subTest(name=name):
@@ -831,6 +882,36 @@ class Archives(unittest.TestCase):
                 self.assertFalse(data.with_suffix(".meta.json").exists())
                 self.assertEqual(data.read_bytes(), self.raw.read_bytes())
 
+    def test_zip_shared_name_uses_matching_input_in_either_order(self):
+        # Both "sample" and "sample.data" map to "sample.zip". Even identical
+        # bytes must match the path recorded when the ZIP was created.
+        for data_first in (False, True):
+            with self.subTest(data_first=data_first):
+                folder = self.root / str(data_first)
+                data = folder / "sample.data"
+                bare = folder / "sample"
+                archive = folder / "sample.zip"
+                self.start("merge", data, self.raw, watch_tty=True)
+                self.answer(b"Write merged JSON?", b"n")
+                self.answer(b"Compress now?", b"y")
+                self.finish_menu()
+                receipt = self.check_zip_receipt(archive, data, include_json=False)
+                bare.write_bytes(data.read_bytes())
+                sources = (data, bare) if data_first else (bare, data)
+                out = folder / "next.data"
+                self.start("merge", out, *sources)
+                self.answer(b"Write merged JSON?", b"n")
+                self.answer(b"Compress now?", b"n")
+                self.press(CLEANUP, b"A" + ENTER)
+                self.answer(DELETE_FILES, b"y")
+                self.assertEqual(self.proc.wait(timeout=5), 0)
+                self.assertNotIn(b"Keeping unverified ZIP", self.transcript)
+                self.assertFalse(archive.exists())
+                self.assertFalse(receipt.exists())
+                self.assertEqual(data.read_bytes(), self.raw.read_bytes())
+                self.assertEqual(bare.read_bytes(), self.raw.read_bytes())
+                self.assertEqual(out.read_bytes(), self.raw.read_bytes() * 2)
+
     def test_zip_cleanup_all_on_later_quit(self):
         seed = self.generate("seed", 1, "A")
         previous = self.quit_to_picker("previous", score=2)
@@ -839,8 +920,8 @@ class Archives(unittest.TestCase):
         self.finish_menu()
         exports = previous.parent / "exports"
         archive = exports / f"{previous.stem}.zip"
-        self.assertCountEqual(exports.iterdir(), [archive])
         receipt = self.check_zip_receipt(archive, previous)
+        self.assertCountEqual(exports.iterdir(), [archive, receipt])
         # A byte-identical copy at another path is unrelated to this merge.
         unrelated = exports / "unrelated.zip"
         original = archive.read_bytes()

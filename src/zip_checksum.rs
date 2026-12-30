@@ -1,13 +1,13 @@
-//! Local evidence for ZIPs written here. Never open an archive as a ZIP
-//! during cleanup or take file paths from its metadata.
+//! Keep a SHA-256 record beside the ZIP. Never extract archive entries
+//! during cleanup or use a path supplied by a checksum record.
 use crate::export::{check_cancelled, Dataset};
 use crate::publication::{open_input, unchanged};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File, Metadata};
+use std::fs::{File, Metadata};
 use std::io::{Read, Seek, Write};
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -23,81 +23,28 @@ struct Receipt {
     meta_sha256: Option<String>,
 }
 
-#[cfg(not(test))]
-fn state_root() -> Option<PathBuf> {
-    let absolute = |key| {
-        std::env::var_os(key)
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-    };
-    #[cfg(windows)]
-    return absolute("LOCALAPPDATA");
-    #[cfg(target_os = "macos")]
-    return absolute("HOME").map(|home| home.join("Library/Application Support"));
-    #[cfg(all(unix, not(target_os = "macos")))]
-    absolute("XDG_STATE_HOME").or_else(|| absolute("HOME").map(|home| home.join(".local/state")))
+pub(crate) fn receipt_path(zip: &Path) -> PathBuf {
+    zip.with_added_extension("sha256.json")
 }
 
-// Avoid polluting a developer's real profile or mutating global environment
-// variables shared by concurrently running tests.
-#[cfg(test)]
-fn state_root() -> Option<PathBuf> {
-    thread_local! { static ROOT: tempfile::TempDir = tempfile::tempdir().unwrap(); }
-    Some(ROOT.with(|dir| dir.path().to_owned()))
-}
+const MAX_RECORD: u64 = 4096;
 
-fn app_dir(root: &Path) -> PathBuf {
-    root.join(if cfg!(any(windows, target_os = "macos")) {
-        "Nekogen"
-    } else {
-        "nekogen"
-    })
-}
-
-fn check_private(meta: &Metadata, private: bool) -> Result<(), String> {
+fn check_receipt(meta: &Metadata) -> Result<(), String> {
+    if !meta.is_file() || meta.len() > MAX_RECORD {
+        return Err("Invalid ZIP checksum record".into());
+    }
     #[cfg(unix)]
-    if meta.uid() != nix::unistd::geteuid().as_raw()
-        || meta.mode() & (if private { 0o077 } else { 0o022 }) != 0
-    {
-        return Err("Untrusted ZIP checksum ownership or permissions".into());
+    if meta.uid() != nix::unistd::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+        return Err("Unexpected ZIP checksum ownership or permissions".into());
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        let _ = private;
-        // Windows inherits the user's LOCALAPPDATA permissions. Reject
-        // junctions and other reparse points as well as symbolic links.
         if meta.file_attributes() & 0x400 != 0 {
             return Err("Redirected ZIP checksum path".into());
         }
     }
     Ok(())
-}
-
-fn state_dir(create: bool) -> Result<PathBuf, String> {
-    let root = state_root().ok_or("No per-user state directory available")?;
-    let app = app_dir(&root);
-    let dir = app.join("zip-checksums");
-    for path in [&root, &app, &dir] {
-        if create {
-            let mut builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            builder.mode(0o700);
-            builder
-                .recursive(true)
-                .create(path)
-                .map_err(|e| format!("Cannot create '{}': {e}", path.display()))?;
-        }
-        let meta = path.symlink_metadata().map_err(|e| e.to_string())?;
-        if !meta.is_dir() {
-            return Err(format!(
-                "Expected a local directory at '{}'",
-                path.display()
-            ));
-        }
-        check_private(&meta, path == &dir)?;
-    }
-    dir.canonicalize().map_err(|e| e.to_string())
 }
 
 #[cfg(unix)]
@@ -138,14 +85,6 @@ fn key(data: &Path, zip: &Path) -> Result<String, String> {
             .to_le_bytes(),
     );
     Ok(format!("{:x}", hash.finalize()))
-}
-
-pub(crate) fn receipt_path(data: &Path, zip: &Path) -> Option<PathBuf> {
-    Some(
-        state_dir(false)
-            .ok()?
-            .join(format!("{}.json", key(data, zip).ok()?)),
-    )
 }
 
 // Limit reads even if a file grows continuously. Verify an exact length,
@@ -213,7 +152,9 @@ impl Finished {
         println!("ZIP SHA-256: {}", self.sha256);
         match self.save(data, zip, json, cancelled) {
             Ok(path) => println!("ZIP checksum record: {}", path.display()),
-            Err(e) => eprintln!("Warning: ZIP saved without a trusted checksum record ({e}). This ZIP will be kept during cleanup."),
+            Err(e) => {
+                eprintln!("Warning: ZIP saved, but its checksum record could not be saved ({e}).")
+            }
         }
     }
 
@@ -225,18 +166,21 @@ impl Finished {
         cancelled: &AtomicBool,
     ) -> Result<PathBuf, String> {
         check_cancelled(cancelled)?;
-        let key = key(&data.path, zip)?;
-        let dir = state_dir(true)?;
-        let path = dir.join(format!("{key}.json"));
+        let binding = key(&data.path, zip)?;
+        let path = receipt_path(zip);
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
         let receipt = Receipt {
-            path_sha256: key,
+            path_sha256: binding,
             zip_sha256: self.sha256.clone(),
             zip_bytes: self.meta.len(),
             data_sha256: data.sha256.clone(),
             data_bytes: data.bytes,
             meta_sha256: json.map(|bytes| format!("{:x}", Sha256::digest(bytes))),
         };
-        let mut temp = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
+        let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
         serde_json::to_writer_pretty(&mut temp, &receipt).map_err(|e| e.to_string())?;
         temp.flush()
             .and_then(|_| temp.as_file().sync_all())
@@ -250,7 +194,7 @@ impl Finished {
         let same = self.meta.len() == now.len();
         if !same
             || identity(&file, &now)? != self.id
-            || receipt_path(&data.path, zip).as_ref() != Some(&path)
+            || key(&data.path, zip)? != receipt.path_sha256
         {
             return Err("ZIP changed before checksum publication".into());
         }
@@ -293,16 +237,12 @@ pub(crate) fn verify(
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
     check_cancelled(cancelled)?;
+    if receipt_path(zip) != receipt {
+        return Err("Unexpected ZIP checksum path".into());
+    }
     let key = key(&data.path, zip)?;
-    if state_dir(false)?.join(format!("{key}.json")) != receipt {
-        return Err("Untrusted ZIP checksum path".into());
-    }
     let before = receipt.symlink_metadata().map_err(|e| e.to_string())?;
-    const MAX_RECORD: u64 = 4096;
-    if !before.is_file() || before.len() > MAX_RECORD {
-        return Err("Invalid ZIP checksum record".into());
-    }
-    check_private(&before, true)?;
+    check_receipt(&before)?;
     let (file, meta) = open_input(receipt)?;
     if !unchanged(&before, &meta) {
         return Err("Invalid ZIP checksum record".into());
@@ -337,6 +277,7 @@ pub(crate) fn verify(
 mod tests {
     use super::*;
     use crate::export::write_zip;
+    use std::fs;
     use tempfile::tempdir;
 
     fn dataset(root: &Path) -> Dataset {
@@ -361,7 +302,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         fs::write(&json, b"{}").unwrap();
         write_zip(&data, Some((&json, b"{}")), &zip, &cancel).unwrap();
-        let receipt = receipt_path(&data.path, &zip).unwrap();
+        let receipt = receipt_path(&zip);
         let record: Receipt = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
         let bytes = fs::read(&zip).unwrap();
         assert_eq!(record.zip_bytes, bytes.len() as u64);
@@ -383,24 +324,19 @@ mod tests {
     }
 
     #[test]
-    fn data_only_receipt_is_private_and_recreated_archives_get_distinct_keys() {
+    fn data_only_receipt_is_adjacent_and_cannot_authorize_a_recreated_zip() {
         let dir = tempdir().unwrap();
         let data = dataset(dir.path());
         let zip = dir.path().join("sample.zip");
         let cancel = AtomicBool::new(false);
         write_zip(&data, None, &zip, &cancel).unwrap();
-        let receipt = receipt_path(&data.path, &zip).unwrap();
+        let receipt = receipt_path(&zip);
         let original = fs::read(&receipt).unwrap();
         let record: Receipt = serde_json::from_slice(&original).unwrap();
         assert!(record.meta_sha256.is_none());
+        assert_eq!(receipt, dir.path().join("sample.zip.sha256.json"));
         #[cfg(unix)]
-        {
-            assert_eq!(receipt.metadata().unwrap().mode() & 0o077, 0);
-            assert_eq!(
-                receipt.parent().unwrap().metadata().unwrap().mode() & 0o077,
-                0
-            );
-        }
+        assert_eq!(receipt.metadata().unwrap().mode() & 0o077, 0);
         verify(&data, &zip, &receipt, &mut [0; 4], &cancel).unwrap();
         let stop = AtomicBool::new(true);
         assert_eq!(
@@ -409,13 +345,11 @@ mod tests {
         );
         fs::rename(&zip, dir.path().join("old.zip")).unwrap();
         write_zip(&data, None, &zip, &cancel).unwrap();
-        let next = receipt_path(&data.path, &zip).unwrap();
-        assert_ne!(next, receipt);
+        // The older checksum must survive even if the new ZIP is byte-identical.
         assert_eq!(fs::read(&receipt).unwrap(), original);
         assert!(verify(&data, &zip, &receipt, &mut [0; 4], &cancel).is_err());
-        verify(&data, &zip, &next, &mut [0; 4], &cancel).unwrap();
-        fs::write(&next, b"{}").unwrap();
-        assert!(verify(&data, &zip, &next, &mut [0; 4], &cancel).is_err());
+        fs::write(&receipt, b"{}").unwrap();
+        assert!(verify(&data, &zip, &receipt, &mut [0; 4], &cancel).is_err());
     }
 
     #[test]
@@ -425,8 +359,7 @@ mod tests {
         let zip = dir.path().join("sample.zip");
         fs::write(&zip, b"opaque").unwrap();
         let cancel = AtomicBool::new(false);
-        assert!(receipt_path(&data.path, &zip).is_none());
-        assert!(!app_dir(&state_root().unwrap()).exists());
+        assert!(!receipt_path(&zip).exists());
         let file = File::open(&zip).unwrap();
         let done = measure(&file, &mut [0; 3], &cancel).unwrap();
         let receipt = done.save(&data, &zip, None, &cancel).unwrap();
@@ -437,16 +370,19 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn redirected_state_cannot_authorize_cleanup_or_prevent_zip_creation() {
+    fn checksum_symlink_never_writes_through_or_qualifies_for_cleanup() {
         let dir = tempdir().unwrap();
         let data = dataset(dir.path());
         let zip = dir.path().join("sample.zip");
+        let receipt = receipt_path(&zip);
         let cancel = AtomicBool::new(false);
-        let parent = state_root().unwrap();
-        let elsewhere = tempdir().unwrap();
-        std::os::unix::fs::symlink(elsewhere.path(), app_dir(&parent)).unwrap();
+        let other = dir.path().join("keep.json");
+        fs::write(&other, b"keep").unwrap();
+        std::os::unix::fs::symlink(&other, &receipt).unwrap();
         write_zip(&data, None, &zip, &cancel).unwrap();
         assert!(zip.is_file());
-        assert_eq!(elsewhere.path().read_dir().unwrap().count(), 0);
+        assert!(receipt.is_symlink());
+        assert_eq!(fs::read(&other).unwrap(), b"keep");
+        assert!(verify(&data, &zip, &receipt, &mut [0; 4], &cancel).is_err());
     }
 }
