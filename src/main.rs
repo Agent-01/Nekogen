@@ -1,6 +1,7 @@
 mod chess;
 mod cleanup;
 mod config;
+mod discovery;
 mod export;
 #[cfg(unix)]
 mod fifo;

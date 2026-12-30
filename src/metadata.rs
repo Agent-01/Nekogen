@@ -1,9 +1,9 @@
 //! Portable merge metadata. A merge has no single engine, host, or run time.
-//! Keep it distinct from RunMetadata so a merge is never treated as another
-//! generated game batch during the automatic search for completed runs.
+//! Keep direct inputs distinct from the hashes inherited from older merges.
 use crate::export::{check_cancelled, Dataset};
 use crate::tools::REC_BYTES;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -21,6 +21,9 @@ pub(crate) fn companion(path: &Path, extension: &str) -> PathBuf {
 // from the JSON. Associate a sidecar only with bytes this merge actually read.
 #[derive(Deserialize)]
 struct Details {
+    kind: Option<String>,
+    shuffled: Option<bool>,
+    sources: Option<Vec<RecordedSource>>,
     run_id: Option<String>,
     data_file: String,
     data_bytes: u64,
@@ -34,6 +37,225 @@ struct Details {
     black_wins: Option<u64>,
 }
 
+#[derive(Deserialize)]
+struct RecordedSource {
+    data_file: String,
+    data_bytes: u64,
+    sha256: String,
+    #[serde(flatten)]
+    lineage: Lineage,
+}
+
+// A group records one way of constructing a dataset. Two verified copies
+// can have the same bytes but different groupings (e.g. A+B+C and AB+C).
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) struct SourceGroup {
+    pub sha256: String,
+    pub source_hashes: Vec<String>,
+}
+
+// Keep direct inputs and the earlier links between them, so resolving AB
+// later still reveals the repeat in a merge of AB and BC. A flat set loses
+// this information when an intermediate file is removed.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub(crate) struct Lineage {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_hashes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_history: Vec<SourceGroup>,
+}
+
+impl Lineage {
+    pub fn add_group(&mut self, root: &str, sha256: &str, hashes: &[String]) {
+        if hashes.is_empty() {
+            return;
+        }
+        if root == sha256 && self.source_hashes.is_empty() {
+            self.source_hashes = hashes.to_vec();
+        } else {
+            self.source_history.push(SourceGroup {
+                sha256: sha256.to_owned(),
+                source_hashes: hashes.to_vec(),
+            });
+        }
+    }
+
+    fn normalize(&mut self, root: &str) -> Option<()> {
+        if self.source_hashes.is_empty() && !self.source_history.is_empty() {
+            return None;
+        }
+        for group in &mut self.source_history {
+            if !valid_hash(&group.sha256) || group.source_hashes.is_empty() {
+                return None;
+            }
+            group.sha256.make_ascii_lowercase();
+        }
+        for h in self.source_hashes.iter_mut().chain(
+            self.source_history
+                .iter_mut()
+                .flat_map(|group| &mut group.source_hashes),
+        ) {
+            if !valid_hash(h) {
+                return None;
+            }
+            h.make_ascii_lowercase();
+        }
+        self.source_history.sort_unstable();
+        self.source_history.dedup();
+        // An unrelated link must never alter the history of a different
+        // dataset in the picker. Walk only groups reachable from this input.
+        let mut links = std::collections::HashMap::new();
+        for group in &self.source_history {
+            links
+                .entry(group.sha256.as_str())
+                .or_insert_with(Vec::new)
+                .extend(group.source_hashes.iter().map(String::as_str));
+        }
+        let mut pending = vec![root];
+        pending.extend(self.source_hashes.iter().map(String::as_str));
+        while let Some(hash) = pending.pop() {
+            if let Some(children) = links.remove(hash) {
+                pending.extend(children);
+            }
+        }
+        links.is_empty().then_some(())
+    }
+}
+
+fn valid_hash(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+impl Details {
+    fn matches(&self, input: &Dataset) -> bool {
+        self.data_file.rsplit(['/', '\\']).next() == input.path.file_name().and_then(|s| s.to_str())
+            && self.data_bytes == input.bytes
+            && self.record_bytes == REC_BYTES
+            && self.total_positions.checked_mul(REC_BYTES as u64) == Some(input.bytes)
+            && self.sha256.eq_ignore_ascii_case(&input.sha256)
+    }
+
+    fn lineage(&self) -> Option<Lineage> {
+        if self.kind.as_deref() != Some("merge") {
+            return None;
+        }
+        let mut total = 0u64;
+        let mut lineage = Lineage::default();
+        let root = self.sha256.to_ascii_lowercase();
+        for source in self.sources.as_ref()? {
+            if source.data_file.is_empty()
+                || source.data_bytes % REC_BYTES as u64 != 0
+                || !valid_hash(&source.sha256)
+                || (source.lineage.source_hashes.is_empty()
+                    && !source.lineage.source_history.is_empty())
+            {
+                return None;
+            }
+            total = total.checked_add(source.data_bytes)?;
+            if source.data_bytes == 0 {
+                continue;
+            }
+            let hash = source.sha256.to_ascii_lowercase();
+            // Preserve multiplicity in each group. A one-input copy can
+            // share its source's digest and should inherit its links.
+            if hash != root {
+                lineage.source_hashes.push(hash.clone());
+            } else if source.data_bytes != self.data_bytes {
+                return None;
+            }
+            lineage.add_group(&root, &hash, &source.lineage.source_hashes);
+            lineage
+                .source_history
+                .extend_from_slice(&source.lineage.source_history);
+        }
+        lineage.normalize(&root)?;
+        (total == self.data_bytes && total != 0).then_some(lineage)
+    }
+}
+
+// For plain merges the source files are consecutive byte ranges. Check
+// them during the whole-file scan, even when a range crosses buffer boundaries.
+// Shuffling removes those boundaries, so only the overall hash is verifiable.
+fn verify_contents(
+    input: &Dataset,
+    details: &Details,
+    buf: &mut [u8],
+    cancelled: &AtomicBool,
+) -> Option<()> {
+    let Some(sources) = details
+        .sources
+        .as_ref()
+        .filter(|_| details.shuffled != Some(true))
+    else {
+        return input.stream_verified(buf, cancelled, |_| Ok(())).ok();
+    };
+    let mut parts = sources.iter().filter(|s| s.data_bytes > 0).peekable();
+    let mut offset = 0;
+    let mut digest = Sha256::new();
+    input
+        .stream_verified(buf, cancelled, |mut bytes| {
+            while !bytes.is_empty() {
+                let part = parts
+                    .peek()
+                    .ok_or_else(|| std::io::Error::other("Missing source"))?;
+                let n = (part.data_bytes - offset).min(bytes.len() as u64) as usize;
+                digest.update(&bytes[..n]);
+                bytes = &bytes[n..];
+                offset += n as u64;
+                if offset == part.data_bytes {
+                    if !format!("{:x}", digest.finalize_reset()).eq_ignore_ascii_case(&part.sha256)
+                    {
+                        return Err(std::io::Error::other("Source hash mismatch"));
+                    }
+                    parts.next();
+                    offset = 0;
+                }
+            }
+            Ok(())
+        })
+        .ok()?;
+    parts.next().is_none().then_some(())
+}
+
+// Never use a name from the sidecar to locate another file. Only the sibling
+// pair opened by the directory scan can supply a dataset and its metadata.
+pub(crate) fn verified_candidate(
+    path: &Path,
+    buf: &mut [u8],
+    cancelled: &AtomicBool,
+) -> Option<Dataset> {
+    let originals = crate::cleanup::Originals::snapshot(path)?;
+    let (file, _) = crate::publication::open_input(&companion(path, "meta.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_reader(BufReader::new(file)).ok()?;
+    let is_merge = value.get("kind").is_some() || value.get("sources").is_some();
+    if !is_merge {
+        // A generated run must have the full finalization record.
+        crate::writer::RunMetadata::deserialize(&value).ok()?;
+    }
+    let details: Details = serde_json::from_value(value).ok()?;
+    let lineage = if is_merge {
+        details.lineage()?
+    } else {
+        Lineage::default()
+    };
+    let input = Dataset {
+        path: path.to_owned(),
+        bytes: path.metadata().ok()?.len(),
+        sha256: details.sha256.to_ascii_lowercase(),
+        lineage,
+        originals: Some(originals),
+    };
+    if input.bytes == 0
+        || !valid_hash(&input.sha256)
+        || !details.matches(&input)
+        || details.run_id.as_deref()? != path.file_stem()?.to_str()?
+    {
+        return None;
+    }
+    verify_contents(&input, &details, buf, cancelled)?;
+    input.originals.as_ref()?.matches(path).then_some(input)
+}
+
 fn matching_details(input: &Dataset) -> Option<Details> {
     let path = companion(&input.path, "meta.json");
     if !input.originals.as_ref()?.matches(&input.path) {
@@ -41,12 +263,7 @@ fn matching_details(input: &Dataset) -> Option<Details> {
     }
     let (file, _) = crate::publication::open_input(&path).ok()?;
     let details: Details = serde_json::from_reader(BufReader::new(file)).ok()?;
-    (details.data_file.rsplit(['/', '\\']).next() == input.path.file_name()?.to_str()
-        && details.data_bytes == input.bytes
-        && details.record_bytes == REC_BYTES
-        && details.total_positions == input.bytes / REC_BYTES as u64
-        && details.sha256.eq_ignore_ascii_case(&input.sha256))
-    .then_some(details)
+    details.matches(input).then_some(details)
 }
 
 pub(crate) fn matching_pair(input: &Dataset) -> bool {
@@ -107,6 +324,8 @@ struct Source<'a> {
     data_file: &'a str,
     data_bytes: u64,
     sha256: &'a str,
+    #[serde(flatten)]
+    lineage: Lineage,
     contributor: Option<String>,
 }
 
@@ -129,6 +348,16 @@ pub(crate) fn merged_json(
         check_cancelled(cancelled)?;
         let details = matching_details(input);
         games = games.and_then(|total| total.include(details.as_ref()?));
+        // The quit scan can fill in legacy links while their files still
+        // exist. Explicit CLI merges inherit hashes from each paired JSON.
+        let lineage = if input.lineage.source_hashes.is_empty() {
+            details
+                .as_ref()
+                .and_then(Details::lineage)
+                .unwrap_or_default()
+        } else {
+            input.lineage.clone()
+        };
         let contributor = details.map(|m| m.contributor.trim().to_owned());
         if let Some(name) = &contributor {
             contributors.add(name);
@@ -137,6 +366,7 @@ pub(crate) fn merged_json(
             data_file: filename(&input.path)?,
             data_bytes: input.bytes,
             sha256: &input.sha256,
+            lineage,
             contributor,
         });
     }
@@ -182,6 +412,7 @@ mod tests {
     fn missing_or_stale_sidecars_never_invent_statistics() {
         let dir = tempfile::tempdir().unwrap();
         let mut input = Dataset {
+            lineage: Default::default(),
             originals: None,
             path: dir.path().join("raw.data"),
             bytes: 32,

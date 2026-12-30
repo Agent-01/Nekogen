@@ -740,6 +740,7 @@ fn merge_data_impl(
         .filter_map(|input| {
             input.digest.map(|hash| Dataset {
                 path: input.path.to_owned(),
+                lineage: Default::default(),
                 originals: input.originals,
                 bytes: input.initial.len(),
                 sha256: format!("{:x}", hash.into_inner().finalize()),
@@ -749,6 +750,7 @@ fn merge_data_impl(
     Ok((
         Dataset {
             path: out_path.to_owned(),
+            lineage: Default::default(),
             originals: None,
             bytes: total_bytes,
             sha256,

@@ -6,18 +6,34 @@ use crate::keyboard::Keyboard;
 use crate::tools::REC_BYTES;
 use dialoguer::console::{measure_text_width, pad_str, style, truncate_str, Alignment, Key, Term};
 use dialoguer::theme::{ColorfulTheme, Theme};
+use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 
 pub(crate) struct FileChoice {
     name: String,
     bytes: u64,
+    hashes: Vec<String>,
 }
 
 impl FileChoice {
     pub fn new(name: &str, bytes: u64) -> Self {
         // File names must never be interpreted as terminal control sequences.
         let name = name.escape_debug().to_string();
-        Self { name, bytes }
+        Self {
+            name,
+            bytes,
+            hashes: Vec::new(),
+        }
+    }
+
+    // Normalized digests of this dataset and its known sources.
+    pub(crate) fn with_hashes(mut self, hashes: Vec<String>) -> Self {
+        self.hashes = hashes;
+        self
+    }
+
+    fn overlaps(&self, used: &HashSet<&str>) -> bool {
+        self.hashes.iter().any(|hash| used.contains(hash.as_str()))
     }
 
     fn label(&self, width: usize, action: FileAction) -> String {
@@ -131,6 +147,37 @@ pub(crate) enum FileAction {
     Cleanup,
 }
 
+fn selected_hashes<'a>(files: &'a [FileChoice], checked: &[bool]) -> HashSet<&'a str> {
+    files
+        .iter()
+        .zip(checked)
+        .filter(|(_, on)| **on)
+        .flat_map(|(file, _)| file.hashes.iter().map(String::as_str))
+        .collect()
+}
+
+// Preserve manual choices. Prefer larger datasets among the remaining
+// candidates, using display order to break ties. Keep output order intact.
+fn fill_choices(files: &[FileChoice], action: FileAction, checked: &mut [bool]) -> bool {
+    if !matches!(action, FileAction::AddToRun(_)) {
+        let added = checked.contains(&false);
+        checked.fill(true);
+        return added;
+    }
+    let mut used = selected_hashes(files, checked);
+    let mut order: Vec<_> = (0..files.len()).filter(|&i| !checked[i]).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(files[i].bytes));
+    let mut added = false;
+    for i in order {
+        if !files[i].overlaps(&used) {
+            used.extend(files[i].hashes.iter().map(String::as_str));
+            checked[i] = true;
+            added = true;
+        }
+    }
+    added
+}
+
 pub(crate) fn select_files(
     input: &mut impl Questions,
     files: &[FileChoice],
@@ -241,12 +288,21 @@ impl<'a> Menu<'a> {
             Key::Char(ch @ (' ' | 'a' | 'A'))
                 if self.typed.is_empty() && matches!(self.options, Options::Files { .. }) =>
             {
-                if let Options::Files { checked, .. } = &mut self.options {
+                if let Options::Files {
+                    files,
+                    action,
+                    checked,
+                } = &mut self.options
+                {
                     if ch == ' ' {
-                        checked[self.cursor] = !checked[self.cursor];
-                    } else {
-                        let all = checked.iter().all(|&on| on);
-                        checked.fill(!all);
+                        if checked[self.cursor]
+                            || !matches!(action, FileAction::AddToRun(_))
+                            || !files[self.cursor].overlaps(&selected_hashes(files, checked))
+                        {
+                            checked[self.cursor] = !checked[self.cursor];
+                        }
+                    } else if !fill_choices(files, *action, checked) {
+                        checked.fill(false);
                     }
                 }
             }
@@ -277,7 +333,17 @@ impl<'a> Menu<'a> {
                             _ => len - 1,
                         };
                     }
-                    Options::Files { checked, .. } => checked.fill(matches!(text, "y" | "yes")),
+                    Options::Files {
+                        files,
+                        action,
+                        checked,
+                    } => {
+                        if matches!(text, "y" | "yes") {
+                            fill_choices(files, *action, checked);
+                        } else if text != "ye" || !matches!(action, FileAction::AddToRun(_)) {
+                            checked.fill(false);
+                        }
+                    }
                 }
                 return None;
             }
@@ -329,8 +395,23 @@ impl<'a> Menu<'a> {
         let mut title = String::new();
         let multi = matches!(self.options, Options::Files { .. });
         let cleanup = self.is_cleanup_picker();
+        let (used, overlap) = match &self.options {
+            Options::Files {
+                files,
+                action: FileAction::AddToRun(_),
+                checked,
+            } => {
+                let used = selected_hashes(files, checked);
+                let overlap = files
+                    .iter()
+                    .zip(checked)
+                    .any(|(file, on)| !on && file.overlaps(&used));
+                (used, overlap)
+            }
+            _ => (HashSet::new(), false),
+        };
         let capacity = height
-            .saturating_sub(3 + usize::from(multi) + usize::from(cleanup))
+            .saturating_sub(3 + usize::from(multi) + usize::from(cleanup || overlap))
             .clamp(1, 12);
         let first = self.cursor / capacity * capacity;
         let end = (first + capacity).min(self.len());
@@ -380,17 +461,24 @@ impl<'a> Menu<'a> {
                     action,
                 } => {
                     row.push_str(if active { "❯ " } else { "  " });
-                    theme
-                        .format_multi_select_prompt_item(
-                            &mut row,
-                            &files[i].label(width.saturating_sub(6), *action),
-                            checked[i],
-                            active,
-                        )
-                        .unwrap();
+                    let label = files[i].label(width.saturating_sub(6), *action);
+                    if !checked[i] && files[i].overlaps(&used) {
+                        row.push_str(&style(format!("[–] {label}")).dim().to_string());
+                    } else {
+                        theme
+                            .format_multi_select_prompt_item(&mut row, &label, checked[i], active)
+                            .unwrap();
+                    }
                 }
             }
             rows.push(row);
+        }
+        if overlap {
+            rows.push(
+                style("[–] overlap · Uncheck conflicting selections first")
+                    .yellow()
+                    .to_string(),
+            );
         }
         rows.push(style(hint).dim().to_string());
         rows
@@ -532,6 +620,89 @@ mod tests {
         menu.key(Key::Char('A'));
         assert_eq!(menu.summary(), "2 selected · 660 B to reclaim");
         assert!(!files[0].label(80, FileAction::Cleanup).contains(" pos"));
+    }
+
+    fn alternatives() -> [FileChoice; 4] {
+        [
+            FileChoice::new("a.data", 32).with_hashes(vec!["a".into()]),
+            FileChoice::new("ab.data", 64).with_hashes(vec!["ab".into(), "a".into(), "b".into()]),
+            FileChoice::new("bc.data", 64).with_hashes(vec!["bc".into(), "b".into(), "c".into()]),
+            FileChoice::new("d.data", 32).with_hashes(vec!["d".into()]),
+        ]
+    }
+
+    fn picker(files: &[FileChoice]) -> Menu<'_> {
+        Menu::new(
+            String::new(),
+            Options::Files {
+                files,
+                action: FileAction::AddToRun(32),
+                checked: vec![false; files.len()],
+            },
+        )
+    }
+
+    fn checks(menu: &Menu<'_>) -> Vec<bool> {
+        let Options::Files { checked, .. } = &menu.options else {
+            unreachable!()
+        };
+        checked.clone()
+    }
+
+    #[test]
+    fn space_keeps_the_first_pick_when_sources_overlap() {
+        let files = alternatives();
+        let mut menu = picker(&files);
+        menu.key(Key::Char(' '));
+        menu.key(Key::ArrowDown);
+        menu.key(Key::Char(' '));
+        assert_eq!(checks(&menu), [true, false, false, false]);
+        assert_eq!(menu.summary(), "1 selected + current · 2 positions · 64 B");
+        let rendered = menu.render(&ColorfulTheme::default(), 20, 80).join("\n");
+        assert!(rendered.contains("[–]") && rendered.contains("overlap"));
+        menu.key(Key::ArrowUp);
+        menu.key(Key::Char(' '));
+        menu.key(Key::ArrowDown);
+        menu.key(Key::Char(' '));
+        menu.key(Key::ArrowUp);
+        menu.key(Key::Char(' '));
+        menu.key(Key::ArrowDown);
+        menu.key(Key::ArrowDown);
+        menu.key(Key::Char(' '));
+        assert_eq!(checks(&menu), [false, true, false, false]);
+    }
+
+    #[test]
+    fn fill_prefers_large_inputs_then_display_order_and_keeps_manual_picks() {
+        let files = alternatives();
+        let mut menu = picker(&files);
+        menu.key(Key::Char('A'));
+        assert_eq!(checks(&menu), [false, true, false, true]);
+        menu.key(Key::Char('a'));
+        assert_eq!(checks(&menu), [false; 4]);
+        menu.key(Key::Char(' '));
+        menu.key(Key::Char('a'));
+        assert_eq!(checks(&menu), [true, false, true, true]);
+        menu.key(Key::Char('a'));
+        assert_eq!(checks(&menu), [false; 4]);
+    }
+
+    #[test]
+    fn typed_yes_uses_disjoint_inputs_only_for_quit_merges() {
+        let files = alternatives();
+        for answer in ["y", "YES"] {
+            for (action, expected) in [
+                (FileAction::AddToRun(32), vec![1, 3]),
+                (FileAction::Merge, vec![0, 1, 2, 3]),
+                (FileAction::Cleanup, vec![]),
+            ] {
+                let mut script = Script([answer.to_string()].into_iter());
+                assert_eq!(
+                    select_files(&mut script, &files, action, &AtomicBool::new(false)).unwrap(),
+                    expected
+                );
+            }
+        }
     }
 
     #[test]

@@ -442,6 +442,204 @@ class Archives(unittest.TestCase):
         (current,) = (self.root / "output").glob(f"{name}_*.data")
         return current
 
+    def make_export(self, name, sources, *, shuffle=False, cleanup=False):
+        dest = self.root / "output" / "exports" / f"{name}.data"
+        flags = ["--shuffle", "--seed", "42"] if shuffle else []
+        self.start("merge", dest, *sources, *flags, watch_tty=True)
+        self.answer(b"Write merged JSON?", b"y")
+        self.press(b"Compress now?", ENTER)
+        if cleanup:
+            self.press(CLEANUP, b"A" + ENTER)
+            self.answer(DELETE, b"yes")
+        else:
+            self.press(CLEANUP, ENTER)
+        self.finish_menu()
+        self.check_pair(dest, True)
+        return dest
+
+    def check_quit_selection(self, current, keys, expected, contributor, *, cleanup=False):
+        out = current.parent / "exports" / f"{current.stem}_merged.data"
+        os.write(self.fd, keys + ENTER)
+        self.answer(b"Write merged JSON?", b"y")
+        self.expect(b"Compress now?")
+        self.check_metadata(out, [current, *expected], contributor)
+        info = json.loads(out.with_suffix(".meta.json").read_text())
+        self.assertEqual([s["sha256"] for s in info["sources"]],
+                         [hashlib.sha256(p.read_bytes()).hexdigest() for p in [current, *expected]])
+        os.write(self.fd, ENTER)
+        if cleanup:
+            self.press(CLEANUP, b"A" + ENTER)
+            self.answer(DELETE, b"yes")
+        else:
+            self.press(CLEANUP, ENTER)
+        self.finish_menu()
+        self.check_pair(out, True)
+        for source in [current, *expected]:
+            self.check_pair(source, not cleanup)
+
+    def test_quit_retains_source_hashes_after_intermediate_cleanup(self):
+        a = self.generate("a", 1, "A")
+        b = self.generate("b", 2, "B")
+        c = self.generate("c", 3, "C")
+        ab = self.make_export("ab", [a, b], shuffle=True)
+        abc = self.make_export("abc", [c, ab], cleanup=True)
+        expected_hashes = {s["sha256"] for s in json.loads(
+            abc.with_suffix(".meta.json").read_text())["sources"]}
+        expected_hashes.update(hashlib.sha256(p.read_bytes()).hexdigest() for p in (a, b))
+        self.check_pair(ab, False)
+        # Both original runs are still on disk but the intermediate is gone.
+        current = self.quit_to_picker("current")
+        self.check_quit_selection(current, b"A", [abc], "Zoe & C & A & B")
+        sidecar = abc.parent / f"{current.stem}_merged.meta.json"
+        inherited = json.loads(sidecar.read_text())["sources"][1]
+        (group,) = inherited["source_history"]
+        self.assertIn(group["sha256"], inherited["source_hashes"])
+        self.assertCountEqual(inherited["source_hashes"] + group["source_hashes"],
+                              expected_hashes)
+
+    def test_quit_resolves_legacy_nested_hashes_while_intermediate_exists(self):
+        a = self.generate("a", 1, "A")
+        b = self.generate("b", 2, "B")
+        c = self.generate("c", 3, "C")
+        ab = self.make_export("ab", [a, b])
+        abc = self.make_export("abc", [ab, c])
+        meta = abc.with_suffix(".meta.json")
+        info = json.loads(meta.read_text())
+        for source in info["sources"]:
+            source.pop("source_hashes", None)
+            source["sha256"] = source["sha256"].upper()
+        meta.write_text(json.dumps(info))
+        current = self.quit_to_picker("current")
+        self.check_quit_selection(current, b"A", [abc], "Zoe & A & B & C")
+
+    def test_quit_checks_independent_sources_after_legacy_merge_cleanup(self):
+        a = self.generate("a", 1, "A")
+        b = self.generate("b", 2, "B")
+        c = self.generate("c", 3, "C")
+        d = self.generate("d", 4, "D")
+        ab = self.make_export("ab", [a, b])
+        bc = self.make_export("bc", [b, c])
+        # A legacy merge recorded only the two direct source hashes.
+        x = self.make_export("x", [ab, bc], shuffle=True)
+        meta = x.with_suffix(".meta.json")
+        info = json.loads(meta.read_text())
+        for source in info["sources"]:
+            source.pop("source_hashes", None)
+            source.pop("source_history", None)
+        meta.write_text(json.dumps(info))
+        final = self.make_export("final", [x, d], cleanup=True)
+        self.check_pair(x, False)
+        current = self.quit_to_picker("current")
+        self.expect(b"Enter Continue")
+        self.assertNotIn(b"exports/final", self.transcript.split(b"Merge this run")[-1])
+        self.check_quit_selection(current, b"A", [c, ab], "Zoe & C & A & B")
+        self.check_pair(final, True)
+
+    def test_quit_follows_verified_copy_with_more_detailed_history(self):
+        a = self.generate("a", 1, "A")
+        b = self.generate("b", 2, "B")
+        c = self.generate("c", 3, "C")
+        d = self.generate("d", 4, "D")
+        abc = self.make_export("abc", [a, b, c])
+        raw = self.root / "raw-ab.data"
+        raw.write_bytes(a.read_bytes() + b.read_bytes())
+        other = self.make_export("other", [raw, c])
+        self.assertEqual(abc.read_bytes(), other.read_bytes())
+        # Both later exports use the less detailed copy. One repeats A.
+        bad = self.make_export("bad", [other, a])
+        good = self.make_export("good", [other, d], cleanup=True)
+        self.check_pair(other, False)
+        current = self.quit_to_picker("current")
+        self.expect(b"Enter Continue")
+        self.assertNotIn(b"exports/bad", self.transcript.split(b"Merge this run")[-1])
+        self.press(b"Merge this run", b"A" + ENTER)
+        self.answer(b"Write merged JSON?", b"y")
+        self.press(b"Compress now?", ENTER)
+        self.press(CLEANUP, ENTER)
+        self.finish_menu()
+        out = good.parent / f"{current.stem}_merged.data"
+        self.assertEqual(out.read_bytes(), current.read_bytes() + good.read_bytes())
+        self.check_pair(bad, True)
+
+    def test_quit_reuses_shuffled_export_after_originals_removed(self):
+        first = self.generate("a", 1, "A")
+        second = self.generate("b", 2, "B")
+        export = self.make_export("prior", [first, second], shuffle=True, cleanup=True)
+        self.check_pair(first, False)
+        self.check_pair(second, False)
+        current = self.quit_to_picker("current", interrupt=True)
+        self.expect(b"exports/prior.data")
+        self.check_quit_selection(current, b" ", [export], "Zoe & A & B")
+
+    def test_quit_all_prefers_export_and_cleanup_leaves_covered_runs(self):
+        first = self.generate("a", 1, "A")
+        second = self.generate("b", 2, "B")
+        export = self.make_export("combined", [first, second])
+        current = self.quit_to_picker("current")
+        self.check_quit_selection(current, b"A", [export], "Zoe & A & B", cleanup=True)
+        # Only the current run and export were direct inputs to this merge.
+        self.check_pair(first, True)
+        self.check_pair(second, True)
+
+    def test_quit_manual_original_blocks_overlapping_export(self):
+        first = self.generate("a", 1, "A")
+        second = self.generate("b", 2, "B")
+        export = self.make_export("combined", [first, second])
+        current = self.quit_to_picker("current")
+        self.expect(b"exports/combined.data")
+        # Select A, wrap to the last row, and try to add A+B.
+        self.check_quit_selection(current, b" " + UP + b" ", [first], "Zoe & A")
+        self.check_pair(second, True)
+        self.check_pair(export, True)
+
+    def test_quit_overlapping_exports_and_yes_shortcut(self):
+        first = self.generate("a", 1, "A")
+        second = self.generate("b", 2, "B")
+        third = self.generate("c", 3, "C")
+        ab = self.make_export("ab", [first, second])
+        bc = self.make_export("bc", [second, third])
+        current = self.quit_to_picker("current")
+        self.expect(b"exports/ab.data")
+        self.expect(b"exports/bc.data")
+        # The two exports share B. The tie goes to AB, leaving C available.
+        self.check_quit_selection(current, b"yes", [third, ab], "Zoe & C & A & B")
+        self.check_pair(bc, True)
+
+    def test_quit_ignores_export_containing_current_and_bad_pairs(self):
+        same = self.generate("same", 9, "Same")
+        earlier = self.generate("earlier", 1, "A")
+        self.make_export("overlap", [same, earlier])
+        # No overlap with the current run, so these require independent
+        # checks of the file bytes and source metadata.
+        corrupt = self.make_export("corrupt", [earlier, self.raw])
+        invalid = corrupt.parent / "invalid.data"
+        invalid.write_bytes(corrupt.read_bytes())
+        info = json.loads(corrupt.with_suffix(".meta.json").read_text())
+        info.update(data_file=invalid.name, run_id=invalid.stem)
+        info["sources"][0]["sha256"] = "bad"
+        invalid.with_suffix(".meta.json").write_text(json.dumps(info))
+        corrupt.write_bytes(b"x" * corrupt.stat().st_size)
+        (corrupt.parent / "orphan.data").write_bytes(self.raw.read_bytes())
+        current = self.quit_to_picker("current")
+        self.assertEqual(same.read_bytes(), current.read_bytes())
+        self.expect(b"Enter Continue")
+        picker = self.transcript.split(b"Merge this run")[-1]
+        self.assertNotIn(b"exports/", picker)
+        self.check_quit_selection(current, b"A", [earlier], "Zoe & A")
+
+    def test_quit_rejects_repeated_sources_and_incorrect_segment_hashes(self):
+        a = self.generate("a", 1, "A")
+        self.make_export("repeated", [a, a], shuffle=True)
+        bad = self.make_export("bad", [a, self.raw])
+        meta = bad.with_suffix(".meta.json")
+        info = json.loads(meta.read_text())
+        info["sources"][0]["sha256"] = "0" * 64
+        meta.write_text(json.dumps(info))
+        current = self.quit_to_picker("current")
+        self.expect(b"Enter Continue")
+        self.assertNotIn(b"exports/", self.transcript.split(b"Merge this run")[-1])
+        self.check_quit_selection(current, b"A", [a], "Zoe & A")
+
     def test_keyboard_subset_merge_and_cleanup(self):
         untouched = self.generate("c", 3, "Cora")
         first = self.generate("a", 1, "Ari")

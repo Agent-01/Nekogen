@@ -1,88 +1,11 @@
+use crate::discovery::prior_runs;
 use crate::export::{check_cancelled, merge_verified, write_json, write_zip, Dataset};
 use crate::menu::{self, confirm, Compression, Confirmation, FileAction, FileChoice, Questions};
 use crate::metadata::{companion, merged_json};
-use crate::tools::{REC_BYTES, STREAM_BYTES};
+use crate::tools::REC_BYTES;
 use crate::writer::RunMetadata;
-use std::collections::HashSet;
-use std::fs;
-use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-
-// A .data file can still be growing. Only trust the metadata written by
-// DataSink::finalize, and always read the sibling file, never a path from JSON.
-fn completed_run(path: &Path, buf: &mut [u8], cancelled: &AtomicBool) -> Option<Dataset> {
-    let originals = crate::cleanup::Originals::snapshot(path)?;
-    let json = path.with_extension("meta.json");
-    let (file, _) = crate::publication::open_input(&json).ok()?;
-    let meta: RunMetadata = serde_json::from_reader(BufReader::new(file)).ok()?;
-    let bytes = path.metadata().ok()?.len();
-    if path.file_stem()?.to_str()? != meta.run_id
-        || path.file_name()?.to_str()? != meta.data_file.rsplit(['/', '\\']).next()?
-        || meta.record_bytes != REC_BYTES
-        || bytes == 0
-        || bytes != meta.data_bytes
-        || bytes != meta.total_positions.checked_mul(REC_BYTES as u64)?
-    {
-        return None;
-    }
-    let input = Dataset {
-        path: path.to_owned(),
-        originals: Some(originals),
-        bytes,
-        sha256: meta.sha256.to_ascii_lowercase(),
-    };
-    input.stream_verified(buf, cancelled, |_| Ok(())).ok()?;
-    Some(input)
-}
-
-fn prior_runs(current: &Dataset, cancelled: &AtomicBool) -> io::Result<Vec<Dataset>> {
-    let dir = current
-        .path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut files = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        if cancelled.load(Ordering::Relaxed) {
-            return Ok(Vec::new());
-        }
-        let entry = entry?;
-        let path = entry.path();
-        if path != current.path
-            && path.extension().is_some_and(|ext| ext == "data")
-            && entry.file_type()?.is_file()
-            && path.with_extension("meta.json").exists()
-        {
-            files.push(path);
-        }
-    }
-    let mut verified = Vec::new();
-    if !files.is_empty() {
-        println!(
-            "Checking {} earlier dataset(s) against their metadata...",
-            files.len()
-        );
-        files.sort();
-        let mut seen = HashSet::from([current.sha256.clone()]);
-        let mut buf = vec![0; STREAM_BYTES];
-        for path in files {
-            let run = completed_run(&path, &mut buf, cancelled);
-            if cancelled.load(Ordering::Relaxed) {
-                return Ok(Vec::new());
-            }
-            match run {
-                Some(input) if seen.insert(input.sha256.clone()) => verified.push(input),
-                Some(_) => println!("Skipping identical dataset '{}'.", path.display()),
-                None => println!(
-                    "Skipping incomplete or mismatched dataset '{}'.",
-                    path.display()
-                ),
-            }
-        }
-    }
-    Ok(verified)
-}
+use std::sync::atomic::AtomicBool;
 
 pub fn offer_export(
     meta: &RunMetadata,
@@ -90,25 +13,28 @@ pub fn offer_export(
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
     check_cancelled(cancelled)?;
-    let source = Dataset {
+    let mut source = Dataset {
         path: PathBuf::from(&meta.data_file),
+        lineage: Default::default(),
         originals: crate::cleanup::Originals::snapshot(Path::new(&meta.data_file)),
         bytes: meta.data_bytes,
         sha256: meta.sha256.to_ascii_lowercase(),
     };
     let exports = source.path.with_file_name("exports");
-    let earlier = prior_runs(&source, cancelled).unwrap_or_else(|e| {
+    let earlier = prior_runs(&mut source, cancelled).unwrap_or_else(|e| {
         eprintln!("Cannot check earlier datasets, skipping merge ({e}).");
         Vec::new()
     });
 
     let mut inputs = vec![source];
     if !earlier.is_empty() {
+        let source_dir = inputs[0].path.parent().unwrap_or(Path::new("."));
         let files: Vec<_> = earlier
             .iter()
             .map(|run| {
-                let name = run.path.file_name().unwrap_or_default().to_string_lossy();
-                FileChoice::new(&name, run.bytes)
+                let name = run.path.strip_prefix(source_dir).unwrap_or(&run.path);
+                let hashes = run.hashes().cloned().collect();
+                FileChoice::new(&name.to_string_lossy(), run.bytes).with_hashes(hashes)
             })
             .collect();
         let selected = menu::select_files(
@@ -119,7 +45,21 @@ pub fn offer_export(
         )?;
         if !selected.is_empty() {
             let destination = exports.join(format!("{}_merged.data", meta.run_id));
-            inputs.extend(selected.into_iter().map(|i| earlier[i].clone()));
+            for i in selected {
+                let dataset = &earlier[i];
+                check_cancelled(cancelled)?;
+                if !dataset
+                    .originals
+                    .as_ref()
+                    .is_some_and(|files| files.matches(&dataset.path))
+                {
+                    return Err(format!(
+                        "Input or metadata changed during selection: '{}'",
+                        dataset.path.display()
+                    ));
+                }
+                inputs.push(dataset.clone());
+            }
             println!("Merging {} datasets...", inputs.len());
             let merged = merge_verified(&inputs, &destination, cancelled)?;
             println!(
@@ -270,8 +210,9 @@ mod tests {
     use crate::config::{Config, PRESET_NEKOCHESS};
     use crate::writer::{DataSink, GameCommit};
     use bulletformat::ChessBoard;
-    use std::fs::File;
+    use std::fs::{self, File};
     use std::io::Read;
+    use std::sync::atomic::Ordering;
     use tempfile::tempdir;
     use zip::ZipArchive;
 
@@ -320,7 +261,7 @@ mod tests {
         )
         .unwrap();
         fs::write(root.join("orphan.data"), [5; REC_BYTES]).unwrap();
-        run(&root.join("exports"), "nested", 6);
+        run(&root.join("exports/subfolder"), "nested", 6);
 
         offer_export(&current, ["2".into()].into_iter(), &AtomicBool::new(false)).unwrap();
         let zip = root.join("exports").join(format!("{}.zip", current.run_id));

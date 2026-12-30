@@ -370,6 +370,7 @@ mod tests {
         fs::write(&output, bytes).unwrap();
         let data = Dataset {
             path: output.clone(),
+            lineage: Default::default(),
             originals: None,
             bytes: bytes.len() as u64,
             sha256: format!("{:x}", Sha256::digest(bytes)),
@@ -392,6 +393,7 @@ mod tests {
             json: &Original::snapshot(&json).unwrap(),
             input: &Dataset {
                 path: data.clone(),
+                lineage: Default::default(),
                 originals: None,
                 bytes: 32,
                 sha256: String::new(),

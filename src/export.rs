@@ -24,10 +24,27 @@ pub(crate) struct Dataset {
     pub path: PathBuf,
     pub bytes: u64,
     pub sha256: String,
+    // Earlier generations represented by this input, excluding its own hash.
+    pub lineage: crate::metadata::Lineage,
     pub originals: Option<Box<crate::cleanup::Originals>>,
 }
 
 impl Dataset {
+    // Each digest counts once per input, even when alternate histories of
+    // identical data or a shuffle back to a previous order share a link.
+    pub fn hashes(&self) -> impl Iterator<Item = &String> {
+        let mut seen = HashSet::new();
+        std::iter::once(&self.sha256)
+            .chain(&self.lineage.source_hashes)
+            .chain(
+                self.lineage
+                    .source_history
+                    .iter()
+                    .flat_map(|group| &group.source_hashes),
+            )
+            .filter(move |hash| seen.insert(*hash))
+    }
+
     // Hash exactly the bytes being copied, even if the source was already scanned.
     pub fn stream_verified(
         &self,
@@ -88,10 +105,17 @@ fn validate_inputs(inputs: &[Dataset], cancelled: &AtomicBool) -> Result<u64, St
         return Err("Select at least one .data file to export".into());
     }
     let mut seen = HashSet::new();
+    let mut hashes = HashSet::new();
     let mut total = 0u64;
     for input in inputs {
         check_cancelled(cancelled)?;
         validate_input(input)?;
+        // Enforce disjoint sources at the write boundary as well as the picker.
+        for hash in input.hashes() {
+            if !hashes.insert(hash.to_ascii_lowercase()) {
+                return Err(format!("Overlapping source in '{}'", input.path.display()));
+            }
+        }
         let path = &input.path;
         if input.bytes == 0 {
             return Err(format!("Empty input file: '{}'", path.display()));
@@ -175,6 +199,7 @@ pub(crate) fn merge_verified(
             }
             Ok(Dataset {
                 path: destination.to_owned(),
+                lineage: Default::default(),
                 originals: None,
                 bytes,
                 sha256: format!("{:x}", merged.finalize()),
@@ -286,6 +311,7 @@ mod tests {
         let data = fs::read(path).unwrap();
         Dataset {
             path: path.to_owned(),
+            lineage: Default::default(),
             originals: None,
             bytes: data.len() as u64,
             sha256: format!("{:x}", Sha256::digest(&data)),
@@ -389,6 +415,22 @@ mod tests {
             assert!(merge(&[input.clone(), invalid.clone()], &out).is_err());
         }
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn overlapping_sources_are_rejected_before_writing() {
+        let dir = tempdir().unwrap();
+        let first = dir.path().join("a.data");
+        let second = dir.path().join("ab.data");
+        let output = dir.path().join("merged.data");
+        fs::write(&first, [1; REC_BYTES]).unwrap();
+        fs::write(&second, [2; 2 * REC_BYTES]).unwrap();
+        let a = dataset(&first);
+        let mut ab = dataset(&second);
+        ab.lineage.source_hashes.push(a.sha256.to_ascii_uppercase());
+        let err = merge_verified(&[a, ab], &output, &AtomicBool::new(false)).unwrap_err();
+        assert!(err.contains("Overlapping source"));
+        assert!(!output.exists());
     }
 
     #[test]
